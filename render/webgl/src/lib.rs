@@ -154,6 +154,19 @@ pub struct WebGlRenderBackend {
     viewport_scale_factor: f64,
 }
 
+impl Drop for WebGlRenderBackend {
+    fn drop(&mut self) {
+        // Explicitly release the browser WebGL context so repeated teardown
+        // (e.g. SPA/Blazor navigation) does not exhaust the browser context limit.
+        if let Ok(Some(ext)) = self.gl.get_extension("WEBGL_lose_context")
+            && let Ok(lose_context) = js_sys::Reflect::get(&ext, &JsValue::from_str("loseContext"))
+            && let Some(func) = lose_context.dyn_ref::<js_sys::Function>()
+        {
+            let _ = func.call0(&ext);
+        }
+    }
+}
+
 #[derive(Debug)]
 struct RegistryData {
     gl: Gl,

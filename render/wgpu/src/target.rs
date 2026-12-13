@@ -86,8 +86,12 @@ impl SwapChainTarget {
             .unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
 
         let linear_format = remove_srgb(format);
+        let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC) {
+            usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         let surface_config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,

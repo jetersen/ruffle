@@ -19,6 +19,14 @@ impl TexturePool {
         Default::default()
     }
 
+    /// Drops all currently idle pooled textures (leaving any actively checked-out entries valid).
+    pub fn clear(&mut self) {
+        for pool in self.pools.values() {
+            pool.clear();
+        }
+        self.pools.retain(|_, pool| !pool.is_empty());
+    }
+
     pub fn get_texture(
         &mut self,
         descriptors: &Descriptors,
@@ -137,6 +145,21 @@ impl<Type, Description: BufferDescription> BufferPool<Type, Description> {
             available: Arc::new(Mutex::new(vec![])),
             constructor,
         }
+    }
+
+    /// Drops all idle entries currently sitting in this pool.
+    pub fn clear(&self) {
+        self.available
+            .lock()
+            .expect("Should not be able to lock recursively")
+            .clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.available
+            .lock()
+            .expect("Should not be able to lock recursively")
+            .is_empty()
     }
 
     pub fn take(

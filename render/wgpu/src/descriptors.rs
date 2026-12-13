@@ -32,6 +32,15 @@ impl Debug for Descriptors {
     }
 }
 
+#[cfg(target_family = "wasm")]
+impl Drop for Descriptors {
+    fn drop(&mut self) {
+        // Explicitly destroy the WebGPU GPUDevice so GPU buffers, textures,
+        // and swapchain resources are released immediately on player disposal.
+        self.device.destroy();
+    }
+}
+
 impl Descriptors {
     pub fn new(
         instance: wgpu::Instance,

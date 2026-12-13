@@ -91,6 +91,27 @@ impl WgpuRenderBackend<SwapChainTarget> {
         canvas: web_sys::HtmlCanvasElement,
         webgpu: bool,
     ) -> Result<Self, Error> {
+        Self::for_canvas_with_shared_descriptors(canvas, webgpu, None).await
+    }
+
+    /// Creates a canvas-backed `WgpuRenderBackend`, optionally reusing an existing
+    /// `Arc<Descriptors>` (shared `GPUDevice`, queue, compiled WGSL shaders, and pipelines)
+    /// when rendering with WebGPU across multiple canvases on the same page.
+    #[cfg(target_family = "wasm")]
+    pub async fn for_canvas_with_shared_descriptors(
+        canvas: web_sys::HtmlCanvasElement,
+        webgpu: bool,
+        shared_descriptors: Option<Arc<Descriptors>>,
+    ) -> Result<Self, Error> {
+        if webgpu && let Some(descriptors) = shared_descriptors {
+            let surface = descriptors
+                .wgpu_instance
+                .create_surface(wgpu::SurfaceTarget::Canvas(canvas))?;
+            let target =
+                SwapChainTarget::new(surface, &descriptors.adapter, (1, 1), &descriptors.device);
+            return Self::new(descriptors, target);
+        }
+
         let backends = if webgpu {
             wgpu::Backends::BROWSER_WEBGPU
         } else {
@@ -214,9 +235,28 @@ impl WgpuRenderBackend<crate::target::TextureTarget> {
             None
         }
     }
+
+    /// Reads the rendered frame as straight RGBA8 into a caller-supplied buffer,
+    /// avoiding per-frame allocations in headless workers.
+    pub fn capture_frame_into(&self, dst: &mut Vec<u8>) -> Option<(u32, u32)> {
+        use crate::utils::buffer_to_rgba_into;
+        if let Some(buffer) = &self.target.buffer {
+            let (buffer, dimensions) = buffer.buffer.inner();
+            buffer_to_rgba_into(&self.descriptors.device, buffer, dimensions, None, dst);
+            Some((self.target.size.width, self.target.size.height))
+        } else {
+            None
+        }
+    }
 }
 
 impl<T: RenderTarget> WgpuRenderBackend<T> {
+    /// Releases idle pooled textures and readback buffers without destroying the device or pipelines.
+    pub fn trim_pools(&mut self) {
+        self.texture_pool.clear();
+        self.offscreen_texture_pool.clear();
+        self.offscreen_buffer_pool.clear();
+    }
     pub fn new(descriptors: Arc<Descriptors>, target: T) -> Result<Self, Error> {
         if target.width() > descriptors.limits.max_texture_dimension_2d
             || target.height() > descriptors.limits.max_texture_dimension_2d
@@ -1220,10 +1260,12 @@ async fn request_device(
 
     let mut features = Default::default();
 
-    let optional_features = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+    let mut optional_features = wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
         | wgpu::Features::TEXTURE_COMPRESSION_BC
-        | wgpu::Features::FLOAT32_FILTERABLE
-        | GpuProfiler::ALL_WGPU_TIMER_FEATURES;
+        | wgpu::Features::FLOAT32_FILTERABLE;
+    if cfg!(feature = "profile-with-tracy") {
+        optional_features |= GpuProfiler::ALL_WGPU_TIMER_FEATURES;
+    }
 
     features |= optional_features & adapter.features();
 
@@ -1232,7 +1274,7 @@ async fn request_device(
             label: None,
             required_features: features,
             required_limits: limits,
-            memory_hints: Default::default(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             trace: wgpu::Trace::Off,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
         })
