@@ -17,19 +17,52 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["canvas", "console_error_panic_hook", "webgl", "wgpu-webgl", "webgpu"]
+default = [
+    "canvas",
+    "console_error_panic_hook",
+    "webgl",
+    "wgpu-webgl",
+    "webgpu",
+    "audio",
+    "mp3",
+    "aac",
+    "nellymoser",
+    "video",
+    "default_compatibility_rules",
+    "fluent",
+    "file-dialogs",
+    "zip",
+    "gamepad",
+    "websocket",
+]
+
+# Slim MSP internal build profiles (use with `--no-default-features`)
+msp-internal-silent = ["console_error_panic_hook", "webgpu", "webgl"]
+msp-internal = ["msp-internal-silent", "audio", "mp3"]
 
 # core features
 avm2_debug = ["ruffle_core/avm2_debug"]
 lzma = ["ruffle_core/lzma"]
 jpegxr = ["ruffle_core/jpegxr"]
+audio = ["ruffle_core/audio"]
+mp3 = ["audio", "ruffle_core/mp3"]
+aac = ["audio", "ruffle_core/aac"]
+nellymoser = ["audio", "ruffle_core/nellymoser"]
+default_compatibility_rules = ["ruffle_core/default_compatibility_rules"]
+fluent = ["ruffle_core/fluent"]
 
 # web features
 canvas = ["ruffle_render_canvas"]
 webgl = ["ruffle_render_webgl"]
 webgpu = ["ruffle_render_wgpu"]
 wgpu-webgl = ["ruffle_render_wgpu", "ruffle_render_wgpu/webgl"]
+video = ["dep:ruffle_video_external"]
+file-dialogs = ["dep:rfd", "dep:futures"]
+zip = ["dep:zip"]
+gamepad = []
+websocket = ["dep:gloo-net", "dep:futures-util"]
 profiling = []
+diagnostics = []
 
 [dependencies]
 console_error_panic_hook = { version = "0.1.7", optional = true }
@@ -44,7 +77,7 @@ ruffle_web_common = { path = "common" }
 ruffle_render = { path = "../render" }
 ruffle_render_webgl = { path = "../render/webgl", optional = true }
 ruffle_render_wgpu = { path = "../render/wgpu", optional = true }
-ruffle_video_external = { path = "../video/external", features = ["webcodecs"] }
+ruffle_video_external = { path = "../video/external", features = ["webcodecs"], optional = true }
 url = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = "0.4.77"
@@ -54,26 +87,27 @@ serde = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 base64 = "0.23.1"
 async-channel = { workspace = true }
-futures-util = { version = "0.3.30", features = ["sink"] }
-gloo-net =  { version = "0.8.0", default-features = false, features = ["websocket"] }
-rfd = { workspace = true, features = ["file-handle-inner"] }
+futures-util = { version = "0.3.30", features = ["sink"], optional = true }
+gloo-net =  { version = "0.8.0", default-features = false, features = ["websocket"], optional = true }
+rfd = { workspace = true, features = ["file-handle-inner"], optional = true }
 wasm-streams = "0.7.0"
-futures = { workspace = true }
-zip = { workspace = true }
+futures = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
 
 [dependencies.ruffle_core]
 path = "../core"
-features = ["audio", "mp3", "aac", "nellymoser", "default_compatibility_rules", "default_font", "serde"]
+default-features = false
+features = ["default_font", "serde"]
 
 [dependencies.web-sys]
 workspace = true
 features = [
     "AddEventListenerOptions", "AudioBuffer", "AudioBufferSourceNode", "AudioContext", "AudioContextOptions",
     "AudioDestinationNode", "AudioNode", "AudioParam", "Blob", "BlobPropertyBag",
-    "ChannelMergerNode", "ChannelSplitterNode", "ClipboardEvent", "DataTransfer", "Element", "ErrorEvent",
+    "ChannelMergerNode", "ChannelSplitterNode", "ClipboardEvent", "CssStyleDeclaration", "DataTransfer", "Element", "ErrorEvent",
     "EventTarget", "GainNode", "Headers", "HtmlCanvasElement", "HtmlDocument", "HtmlElement", "HtmlFormElement",
     "HtmlInputElement", "HtmlTextAreaElement", "KeyboardEvent", "Location", "PageTransitionEvent", "PointerEvent",
-    "Request", "RequestInit", "Response", "Storage", "WheelEvent", "Window", "ReadableStream", "RequestCredentials",
+    "Request", "RequestInit", "ResizeObserver", "Response", "Storage", "WheelEvent", "Window", "ReadableStream", "RequestCredentials",
     "Url", "WebGlContextEvent", "Clipboard", "FocusEvent", "FocusOptions", "ShadowRoot", "Gamepad", "GamepadButton", "OffscreenCanvas",
     "TextMetrics", "OffscreenCanvasRenderingContext2d"
 ]

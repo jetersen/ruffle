@@ -1,9 +1,12 @@
 mod canvas_font_renderer;
 
 use super::JavascriptPlayer;
+#[cfg(feature = "file-dialogs")]
 use rfd::{AsyncFileDialog, FileHandle};
+#[cfg(feature = "file-dialogs")]
+use ruffle_core::backend::ui::FileDialogSelection;
 use ruffle_core::backend::ui::{
-    DialogResultFuture, FileDialogResult, FileDialogSelection, FileFilter, MultiDialogResultFuture,
+    DialogResultFuture, FileDialogResult, FileFilter, MultiDialogResultFuture,
     MultiFileDialogResult,
 };
 use ruffle_core::backend::ui::{
@@ -13,21 +16,26 @@ use ruffle_core::font::{FontAtlases, FontQuery};
 use ruffle_web_common::JsResult;
 use std::borrow::Cow;
 use url::Url;
-use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{
-    Blob, FocusOptions, HtmlCanvasElement, HtmlDocument, HtmlElement, HtmlTextAreaElement,
-    Url as JsUrl,
-};
+use wasm_bindgen::JsCast;
+#[cfg(feature = "file-dialogs")]
+use wasm_bindgen::JsValue;
+#[cfg(feature = "file-dialogs")]
+use web_sys::{Blob, Url as JsUrl};
+use web_sys::{FocusOptions, HtmlCanvasElement, HtmlDocument, HtmlElement, HtmlTextAreaElement};
 
+#[cfg(feature = "file-dialogs")]
 use chrono::{DateTime, Utc};
+#[cfg(feature = "file-dialogs")]
 use js_sys::{Array, Uint8Array};
 
+#[cfg(feature = "file-dialogs")]
 pub struct WebFileSelection {
     file_name: String,
     modification_time: Option<DateTime<Utc>>,
     contents: Vec<u8>,
 }
 
+#[cfg(feature = "file-dialogs")]
 impl WebFileSelection {
     pub async fn new_pick(handle: FileHandle) -> Self {
         let contents = handle.read().await;
@@ -56,6 +64,7 @@ impl WebFileSelection {
     }
 }
 
+#[cfg(feature = "file-dialogs")]
 fn build_file_dialog(filters: &[FileFilter], is_mac: bool) -> AsyncFileDialog {
     let mut dialog = AsyncFileDialog::new();
 
@@ -67,6 +76,7 @@ fn build_file_dialog(filters: &[FileFilter], is_mac: bool) -> AsyncFileDialog {
     dialog
 }
 
+#[cfg(feature = "file-dialogs")]
 fn get_extension_from_filename(filename: &str) -> Option<String> {
     std::path::Path::new(filename)
         .extension()
@@ -74,6 +84,7 @@ fn get_extension_from_filename(filename: &str) -> Option<String> {
         .map(|x| ".".to_owned() + x)
 }
 
+#[cfg(feature = "file-dialogs")]
 fn download_as_file(filename: Option<&str>, data: &[u8]) -> Result<(), JsValue> {
     let array = Uint8Array::from(data);
     let blob = Blob::new_with_u8_array_sequence(&Array::of1(&array))?;
@@ -91,6 +102,7 @@ fn download_as_file(filename: Option<&str>, data: &[u8]) -> Result<(), JsValue> 
     Ok(())
 }
 
+#[cfg(feature = "file-dialogs")]
 impl FileDialogSelection for WebFileSelection {
     fn creation_time(&self) -> Option<DateTime<Utc>> {
         // Creation time is not available in JS
@@ -136,6 +148,7 @@ pub struct WebUiBackend {
     clipboard_content: String,
 
     /// Is a dialog currently open
+    #[cfg(feature = "file-dialogs")]
     dialog_open: bool,
 
     use_canvas_font_renderer: bool,
@@ -155,6 +168,7 @@ impl WebUiBackend {
             cursor_visible: true,
             cursor: MouseCursor::Arrow,
             clipboard_content: String::new(),
+            #[cfg(feature = "file-dialogs")]
             dialog_open: false,
             use_canvas_font_renderer,
             font_atlases: FontAtlases::new(),
@@ -182,6 +196,7 @@ impl WebUiBackend {
         self.clipboard_content = content;
     }
 
+    #[cfg(feature = "file-dialogs")]
     fn check_dialog_open(&mut self) -> Option<()> {
         if self.dialog_open {
             return None;
@@ -192,6 +207,7 @@ impl WebUiBackend {
         Some(())
     }
 
+    #[cfg(feature = "file-dialogs")]
     fn show_open_dialog<F, O>(&mut self, filters: &[FileFilter], f: F) -> Option<O>
     where
         F: FnOnce(AsyncFileDialog) -> O,
@@ -377,39 +393,60 @@ impl UiBackend for WebUiBackend {
     }
 
     fn display_file_open_dialog(&mut self, filters: Vec<FileFilter>) -> Option<DialogResultFuture> {
-        let result = self.show_open_dialog(&filters, |d| d.pick_file())?;
+        #[cfg(feature = "file-dialogs")]
+        {
+            let result = self.show_open_dialog(&filters, |d| d.pick_file())?;
 
-        Some(Box::pin(async move {
-            Ok(if let Some(handle) = result.await {
-                FileDialogResult::Selection(Box::new(WebFileSelection::new_pick(handle).await))
-            } else {
-                FileDialogResult::Canceled
-            })
-        }))
+            Some(Box::pin(async move {
+                Ok(if let Some(handle) = result.await {
+                    FileDialogResult::Selection(Box::new(WebFileSelection::new_pick(handle).await))
+                } else {
+                    FileDialogResult::Canceled
+                })
+            }))
+        }
+        #[cfg(not(feature = "file-dialogs"))]
+        {
+            let _ = filters;
+            Some(Box::pin(async move { Ok(FileDialogResult::Canceled) }))
+        }
     }
 
     fn display_file_open_dialog_multiple(
         &mut self,
         filters: Vec<FileFilter>,
     ) -> Option<MultiDialogResultFuture> {
-        let result = self.show_open_dialog(&filters, |d| d.pick_files())?;
+        #[cfg(feature = "file-dialogs")]
+        {
+            let result = self.show_open_dialog(&filters, |d| d.pick_files())?;
 
-        Some(Box::pin(async move {
-            Ok(if let Some(handles) = result.await {
-                let selections = futures::future::join_all(handles.into_iter().map(|h| async {
-                    Box::new(WebFileSelection::new_pick(h).await) as Box<dyn FileDialogSelection>
-                }))
-                .await;
+            Some(Box::pin(async move {
+                Ok(if let Some(handles) = result.await {
+                    let selections =
+                        futures::future::join_all(handles.into_iter().map(|h| async {
+                            Box::new(WebFileSelection::new_pick(h).await)
+                                as Box<dyn FileDialogSelection>
+                        }))
+                        .await;
 
-                MultiFileDialogResult::Selection(selections)
-            } else {
-                MultiFileDialogResult::Canceled
-            })
-        }))
+                    MultiFileDialogResult::Selection(selections)
+                } else {
+                    MultiFileDialogResult::Canceled
+                })
+            }))
+        }
+        #[cfg(not(feature = "file-dialogs"))]
+        {
+            let _ = filters;
+            Some(Box::pin(async move { Ok(MultiFileDialogResult::Canceled) }))
+        }
     }
 
     fn close_file_dialog(&mut self) {
-        self.dialog_open = false;
+        #[cfg(feature = "file-dialogs")]
+        {
+            self.dialog_open = false;
+        }
     }
 
     fn display_file_save_dialog(
@@ -417,12 +454,20 @@ impl UiBackend for WebUiBackend {
         file_name: String,
         _title: String,
     ) -> Option<DialogResultFuture> {
-        self.check_dialog_open()?;
+        #[cfg(feature = "file-dialogs")]
+        {
+            self.check_dialog_open()?;
 
-        Some(Box::pin(async move {
-            Ok(FileDialogResult::Selection(Box::new(
-                WebFileSelection::new_download(file_name),
-            )))
-        }))
+            Some(Box::pin(async move {
+                Ok(FileDialogResult::Selection(Box::new(
+                    WebFileSelection::new_download(file_name),
+                )))
+            }))
+        }
+        #[cfg(not(feature = "file-dialogs"))]
+        {
+            let _ = file_name;
+            None
+        }
     }
 }

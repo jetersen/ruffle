@@ -28,6 +28,7 @@ import {
 } from "../errors.js";
 import { showPanicScreen } from "../ui/panic.js";
 import { createRuffleBuilder } from "../../load-ruffle.js";
+import { callExternalInterface as callGlobalExternalInterface } from "../../ruffle-imports.js";
 import { lookupElement } from "../register-element.js";
 import { configureBuilder } from "../builder.js";
 
@@ -209,6 +210,10 @@ export class InnerPlayer {
     protected readonly onCallbackAvailable: (name: string) => void;
     private readonly onFSCommand: ((command: string, args: string) => void)[] =
         [];
+    private readonly externalCallbacks = new Map<
+        string,
+        (...args: unknown[]) => unknown
+    >();
 
     public constructor(
         element: HTMLElement,
@@ -343,6 +348,26 @@ export class InnerPlayer {
             handler(command, args);
         }
         return true;
+    }
+
+    public onCallback(
+        name: string,
+        handler: (...args: unknown[]) => unknown,
+    ): () => void {
+        this.externalCallbacks.set(name, handler);
+        return () => {
+            if (this.externalCallbacks.get(name) === handler) {
+                this.externalCallbacks.delete(name);
+            }
+        };
+    }
+
+    public invokeExternalInterface(name: string, args: unknown[]): unknown {
+        const handler = this.externalCallbacks.get(name);
+        if (handler) {
+            return handler(...args);
+        }
+        return callGlobalExternalInterface(name, args);
     }
 
     /**

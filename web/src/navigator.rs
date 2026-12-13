@@ -1,10 +1,13 @@
 //! Navigator backend for web
 use crate::SocketProxy;
 use async_channel::{Receiver, Sender};
+#[cfg(feature = "websocket")]
 use futures_util::future::Either;
+#[cfg(feature = "websocket")]
 use futures_util::{SinkExt, StreamExt, future};
+#[cfg(feature = "websocket")]
 use gloo_net::websocket::{Message, futures::WebSocket};
-use js_sys::{Array, Promise, RegExp, Uint8Array};
+use js_sys::{Array, Function, Promise, RegExp, Uint8Array};
 use ruffle_core::Player;
 use ruffle_core::backend::navigator::{
     ErrorResponse, NavigationMethod, NavigatorBackend, OwnedFuture, Request, SuccessResponse,
@@ -56,8 +59,10 @@ pub struct WebNavigatorBackend {
     url_rewrite_rules: Vec<(RegExp, String)>,
     base_url: Option<Url>,
     open_url_mode: OpenUrlMode,
+    #[cfg_attr(not(feature = "websocket"), expect(dead_code))]
     socket_proxies: Vec<SocketProxy>,
     credential_allow_list: Vec<String>,
+    fetch_handler: Option<Function>,
     player: Weak<Mutex<Player>>,
 }
 
@@ -73,6 +78,7 @@ impl WebNavigatorBackend {
         open_url_mode: OpenUrlMode,
         socket_proxies: Vec<SocketProxy>,
         credential_allow_list: Vec<String>,
+        fetch_handler: Option<Function>,
     ) -> Self {
         let window = web_sys::window().expect("window()");
 
@@ -117,6 +123,7 @@ impl WebNavigatorBackend {
             open_url_mode,
             socket_proxies,
             credential_allow_list,
+            fetch_handler,
             player: Weak::new(),
         }
     }
@@ -335,6 +342,8 @@ impl NavigatorBackend for WebNavigatorBackend {
             RequestCredentials::SameOrigin
         };
 
+        let fetch_handler = self.fetch_handler.clone();
+
         Box::pin(async move {
             let init = RequestInit::new();
 
@@ -380,29 +389,63 @@ impl NavigatorBackend for WebNavigatorBackend {
                     })?;
             }
 
-            let window = web_sys::window().expect("window()");
-            let fetchval = JsFuture::from(window.fetch_with_request(&web_request))
-                .await
-                .map_err(|_| {
-                    if url.scheme() == "file" {
-                        create_specific_fetch_error(
-                            "WASM target can't fetch local URL",
-                            url.as_str(),
-                            "",
-                        )
-                    } else {
-                        ErrorResponse {
-                            url: url.to_string(),
-                            error: Error::FetchError("Got JS error".to_string()),
+            let fetch_default = || async {
+                let window = web_sys::window().expect("window()");
+                JsFuture::from(window.fetch_with_request(&web_request))
+                    .await
+                    .map_err(|_| {
+                        if url.scheme() == "file" {
+                            create_specific_fetch_error(
+                                "WASM target can't fetch local URL",
+                                url.as_str(),
+                                "",
+                            )
+                        } else {
+                            ErrorResponse {
+                                url: url.to_string(),
+                                error: Error::FetchError("Got JS error".to_string()),
+                            }
                         }
-                    }
-                })?;
+                    })
+            };
+
+            let fetchval = if let Some(handler) = fetch_handler {
+                let called =
+                    handler
+                        .call1(&JsValue::NULL, &web_request)
+                        .map_err(|err| ErrorResponse {
+                            url: url.to_string(),
+                            error: Error::FetchError(js_error_message(&err)),
+                        })?;
+                let resolved = if let Some(promise) = called.dyn_ref::<Promise>() {
+                    JsFuture::from(promise.clone())
+                        .await
+                        .map_err(|err| ErrorResponse {
+                            url: url.to_string(),
+                            error: Error::FetchError(js_error_message(&err)),
+                        })?
+                } else {
+                    called
+                };
+                if resolved.is_null() || resolved.is_undefined() {
+                    fetch_default().await?
+                } else {
+                    resolved
+                }
+            } else {
+                fetch_default().await?
+            };
 
             let response: WebResponse = fetchval.dyn_into().map_err(|_| ErrorResponse {
                 url: url.to_string(),
                 error: Error::FetchError("Fetch result wasn't a WebResponse".to_string()),
             })?;
-            let url = response.url();
+            let response_url = response.url();
+            let effective_url = if response_url.is_empty() {
+                url.to_string()
+            } else {
+                response_url
+            };
             let status = response.status();
             let redirected = response.redirected();
             if !response.ok() {
@@ -412,11 +455,19 @@ impl NavigatorBackend for WebNavigatorBackend {
                     redirected,
                     0,
                 );
-                return Err(ErrorResponse { url, error });
+                return Err(ErrorResponse {
+                    url: effective_url,
+                    error,
+                });
             }
 
+            let rewritten_url = if response.url().is_empty() {
+                Some(effective_url)
+            } else {
+                None
+            };
             let wrapper: Box<dyn SuccessResponse> = Box::new(WebResponseWrapper {
-                rewritten_url: None,
+                rewritten_url,
                 response,
                 body_stream: None,
             });
@@ -487,6 +538,7 @@ impl NavigatorBackend for WebNavigatorBackend {
         url
     }
 
+    #[cfg(feature = "websocket")]
     fn connect_socket(
         &mut self,
         host: String,
@@ -565,6 +617,36 @@ impl NavigatorBackend for WebNavigatorBackend {
             Ok(())
         }));
     }
+
+    #[cfg(not(feature = "websocket"))]
+    fn connect_socket(
+        &mut self,
+        host: String,
+        port: u16,
+        _timeout: Duration,
+        handle: SocketHandle,
+        _receiver: Receiver<Vec<u8>>,
+        sender: Sender<SocketAction>,
+    ) {
+        tracing::warn!(
+            "WebSocket support is disabled in this build; rejecting socket to {}:{}",
+            host,
+            port
+        );
+        let _ = sender.try_send(SocketAction::Connect(handle, ConnectionState::Failed));
+    }
+}
+
+fn js_error_message(err: &JsValue) -> String {
+    if let Some(s) = err.as_string() {
+        return s;
+    }
+    if let Ok(message) = js_sys::Reflect::get(err, &JsValue::from_str("message"))
+        && let Some(s) = message.as_string()
+    {
+        return s;
+    }
+    "Got JS error".to_string()
 }
 
 struct WebResponseWrapper {

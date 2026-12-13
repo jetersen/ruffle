@@ -203,6 +203,13 @@ inherits = "release"
 [profile.web-wasm-extensions]
 inherits = "release"
 
+[profile.web-wasm-msp]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
 [profile.ci]
 inherits = "release"
 debug-assertions = true

@@ -1,14 +1,17 @@
 #![deny(clippy::unwrap_used)]
 
 //! Ruffle web frontend.
+#[cfg(feature = "audio")]
 mod audio;
 mod builder;
 mod external_interface;
 mod input;
 mod log_adapter;
+mod msp;
 mod navigator;
 mod storage;
 mod ui;
+#[cfg(feature = "zip")]
 mod zip;
 
 use crate::builder::RuffleInstanceBuilder;
@@ -17,15 +20,17 @@ use input::{web_input_to_ruffle_key_descriptor, web_to_ruffle_text_control};
 use js_sys::{Error as JsError, Uint8Array};
 use ruffle_core::context::UpdateContext;
 use ruffle_core::context_menu::ContextMenuCallback;
-use ruffle_core::events::{GamepadButton, MouseButton, MouseWheelDelta, TextControlCode};
+#[cfg(feature = "gamepad")]
+use ruffle_core::events::GamepadButton;
+use ruffle_core::events::{MouseButton, MouseWheelDelta, TextControlCode};
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::{FloatDuration, Player, PlayerEvent, StaticCallstack, ViewportDimensions};
 use ruffle_web_common::JsResult;
 use serde::Serialize;
 use slotmap::{SlotMap, new_key_type};
 use std::any::Any;
+use std::cell::Cell;
 use std::rc::Rc;
-use std::str::FromStr;
 use std::sync::Once;
 use std::sync::{Arc, Mutex};
 use std::{cell::RefCell, error::Error, num::NonZeroI32};
@@ -33,15 +38,15 @@ use tracing_subscriber::layer::{Layered, SubscriberExt};
 use tracing_subscriber::registry::Registry;
 use tracing_wasm::{WASMLayer, WASMLayerConfigBuilder};
 use ui::WebUiBackend;
-use url::Url;
 use wasm_bindgen::convert::FromWasmAbi;
 use wasm_bindgen::prelude::*;
 use web_sys::{
     AddEventListenerOptions, ClipboardEvent, Element, ErrorEvent, EventTarget, FocusEvent,
-    Gamepad as WebGamepad, GamepadButton as WebGamepadButton, HtmlCanvasElement, HtmlElement,
-    KeyboardEvent, Node, PageTransitionEvent, PointerEvent, ShadowRoot, WebGlContextEvent,
-    WheelEvent, Window,
+    HtmlCanvasElement, HtmlElement, KeyboardEvent, Node, PageTransitionEvent, PointerEvent,
+    ResizeObserver, ShadowRoot, WebGlContextEvent, WheelEvent, Window,
 };
+#[cfg(feature = "gamepad")]
+use web_sys::{Gamepad as WebGamepad, GamepadButton as WebGamepadButton};
 
 static RUFFLE_GLOBAL_PANIC: Once = Once::new();
 
@@ -63,6 +68,7 @@ thread_local! {
 }
 
 type AnimationHandler = Closure<dyn FnMut(f64)>;
+type ResizeHandler = Closure<dyn FnMut(js_sys::Array)>;
 
 struct JsCallback<E> {
     target: EventTarget,
@@ -126,6 +132,9 @@ struct RuffleInstance {
     animation_handler: Option<AnimationHandler>, // requestAnimationFrame callback
     animation_handler_id: Option<NonZeroI32>,    // requestAnimationFrame id
     background_tick_mode: bool,
+    idle_mode: bool,
+    size_dirty: Rc<Cell<bool>>,
+    resize_observer: Option<(ResizeObserver, ResizeHandler)>,
     mouse_move_callback: Option<JsCallback<PointerEvent>>,
     mouse_enter_callback: Option<JsCallback<PointerEvent>>,
     mouse_leave_callback: Option<JsCallback<PointerEvent>>,
@@ -144,72 +153,82 @@ struct RuffleInstance {
     has_focus: bool,
     trace_observer: Rc<RefCell<JsValue>>,
     log_subscriber: Arc<Layered<WASMLayer, Registry>>,
+    #[cfg(feature = "gamepad")]
     pressed_buttons: Vec<GamepadButton>,
 }
 
-#[wasm_bindgen(raw_module = "./internal/player/inner.js")]
+#[wasm_bindgen]
 unsafe extern "C" {
     #[derive(Clone)]
     pub type JavascriptPlayer;
 
-    #[wasm_bindgen(method, js_name = "onCallbackAvailable")]
+    #[wasm_bindgen(structural, method, js_name = "onCallbackAvailable")]
     fn on_callback_available(this: &JavascriptPlayer, name: &str);
 
-    #[wasm_bindgen(method, js_name = "getObjectId")]
+    #[wasm_bindgen(structural, method, catch, js_name = "invokeExternalInterface")]
+    pub(crate) fn invoke_external_interface(
+        this: &JavascriptPlayer,
+        method: &str,
+        values: Box<[JsValue]>,
+    ) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(structural, method, js_name = "getObjectId")]
     fn get_object_id(this: &JavascriptPlayer) -> Option<String>;
 
-    #[wasm_bindgen(method, catch, js_name = "callFSCommand")]
+    #[wasm_bindgen(structural, method, catch, js_name = "callFSCommand")]
     fn call_fs_command(this: &JavascriptPlayer, command: &str, args: &str)
     -> Result<bool, JsValue>;
 
-    #[wasm_bindgen(method)]
+    #[wasm_bindgen(structural, method)]
     fn panic(this: &JavascriptPlayer, error: &JsError);
 
-    #[wasm_bindgen(method, js_name = "displayRootMovieDownloadFailedMessage")]
+    #[wasm_bindgen(structural, method, js_name = "displayRootMovieDownloadFailedMessage")]
     fn display_root_movie_download_failed_message(
         this: &JavascriptPlayer,
         invalid_swf: bool,
         fetch_error: String,
     );
 
-    #[wasm_bindgen(method, js_name = "displayRestoredFromBfcacheMessage")]
+    #[wasm_bindgen(structural, method, js_name = "displayRestoredFromBfcacheMessage")]
     fn display_restored_from_bfcache_message(this: &JavascriptPlayer);
 
-    #[wasm_bindgen(method, js_name = "displayMessage")]
+    #[wasm_bindgen(structural, method, js_name = "displayMessage")]
     fn display_message(this: &JavascriptPlayer, message: &str);
 
-    #[wasm_bindgen(method, getter, js_name = "isFullscreen")]
+    #[wasm_bindgen(structural, method, getter, js_name = "isFullscreen")]
     fn is_fullscreen(this: &JavascriptPlayer) -> bool;
 
-    #[wasm_bindgen(catch, method, js_name = "setFullscreen")]
+    #[wasm_bindgen(structural, catch, method, js_name = "setFullscreen")]
     fn set_fullscreen(this: &JavascriptPlayer, is_full: bool) -> Result<(), JsValue>;
 
-    #[wasm_bindgen(method, js_name = "setMetadata")]
+    #[wasm_bindgen(structural, method, js_name = "setMetadata")]
     fn set_metadata(this: &JavascriptPlayer, metadata: JsValue);
 
-    #[wasm_bindgen(method, js_name = "openVirtualKeyboard")]
+    #[wasm_bindgen(structural, method, js_name = "openVirtualKeyboard")]
     fn open_virtual_keyboard(this: &JavascriptPlayer);
 
-    #[wasm_bindgen(method, js_name = "closeVirtualKeyboard")]
+    #[wasm_bindgen(structural, method, js_name = "closeVirtualKeyboard")]
     fn close_virtual_keyboard(this: &JavascriptPlayer);
 
-    #[wasm_bindgen(method, js_name = "isVirtualKeyboardFocused")]
+    #[wasm_bindgen(structural, method, js_name = "isVirtualKeyboardFocused")]
     fn is_virtual_keyboard_focused(this: &JavascriptPlayer) -> bool;
 
-    #[wasm_bindgen(method, js_name = "displayUnsupportedVideo")]
+    #[wasm_bindgen(structural, method, js_name = "displayUnsupportedVideo")]
     fn display_unsupported_video(this: &JavascriptPlayer, url: &str);
 
-    #[wasm_bindgen(method, js_name = "displayClipboardModal")]
+    #[wasm_bindgen(structural, method, js_name = "displayClipboardModal")]
     fn display_clipboard_modal(this: &JavascriptPlayer, access_denied: bool);
 
-    #[wasm_bindgen(method, js_name = "suppressContextMenu")]
+    #[wasm_bindgen(structural, method, js_name = "suppressContextMenu")]
     fn suppress_context_menu(this: &JavascriptPlayer);
 
-    #[wasm_bindgen(method, js_name = "reloadWithCanvasRenderer")]
+    #[cfg(feature = "canvas")]
+    #[wasm_bindgen(structural, method, js_name = "reloadWithCanvasRenderer")]
     fn reload_with_canvas_renderer(this: &JavascriptPlayer);
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "websocket"), expect(dead_code))]
 pub struct SocketProxy {
     host: String,
     port: u16,
@@ -245,6 +264,8 @@ pub enum DeviceFontRenderer {
     Canvas,
 }
 
+pub use crate::msp::CachedSwf;
+
 #[wasm_bindgen]
 impl RuffleHandle {
     /// Stream an arbitrary movie file from (presumably) the Internet.
@@ -276,15 +297,7 @@ impl RuffleHandle {
         parameters: JsValue,
         swf_name: String,
     ) -> Result<(), JsValue> {
-        let window = web_sys::window().ok_or("Expected window")?;
-        let mut url = Url::from_str(&window.location().href()?)
-            .map_err(|e| format!("Error creating url: {e}"))?;
-        url.set_query(None);
-        url.set_fragment(None);
-        if let Ok(mut segments) = url.path_segments_mut() {
-            segments.pop();
-            segments.push(&swf_name);
-        }
+        let url = crate::msp::resolve_movie_url(&swf_name)?;
 
         let mut movie = SwfMovieData::from_data(&swf_data.to_vec(), url.to_string(), None, None)
             .map_err(|e| {
@@ -339,7 +352,9 @@ impl RuffleHandle {
     pub fn restart_animation_loop(&self) {
         let _ = self.with_instance_mut(|instance| {
             instance.background_tick_mode = false;
-            if let Some(handler) = &instance.animation_handler {
+            if !instance.idle_mode
+                && let Some(handler) = &instance.animation_handler
+            {
                 let id = instance
                     .window
                     .request_animation_frame(handler.as_ref().unchecked_ref())
@@ -462,9 +477,14 @@ impl RuffleHandle {
     }
 
     pub fn destroy(&self) {
-        // Remove instance from the active list.
-        let _ = self.remove_instance();
-        // Instance is dropped at this point.
+        // Remove instance from the active list and explicitly drop it before
+        // zeroing the canvas backing store so GPU/WASM resources are released deterministically.
+        if let Ok(instance) = self.remove_instance() {
+            let canvas = instance.canvas.clone();
+            drop(instance);
+            canvas.set_width(0);
+            canvas.set_height(0);
+        }
     }
 
     pub fn call_exposed_callback(
@@ -500,11 +520,18 @@ impl RuffleHandle {
     /// Returns the web AudioContext used by this player.
     /// Returns `None` if the audio backend does not use Web Audio.
     pub fn audio_context(&self) -> Option<web_sys::AudioContext> {
-        self.with_core_mut(|core| {
-            <dyn Any>::downcast_ref::<audio::WebAudioBackend>(core.audio())
-                .map(|audio| audio.audio_context().clone())
-        })
-        .unwrap_or_default()
+        #[cfg(feature = "audio")]
+        {
+            self.with_core_mut(|core| {
+                <dyn Any>::downcast_ref::<audio::WebAudioBackend>(core.audio())
+                    .map(|audio| audio.audio_context().clone())
+            })
+            .unwrap_or_default()
+        }
+        #[cfg(not(feature = "audio"))]
+        {
+            None
+        }
     }
 
     /// Returns whether the `simd128` target feature was enabled at build time.
@@ -541,6 +568,21 @@ impl RuffleHandle {
         }
 
         // Create instance.
+        let size_dirty = Rc::new(Cell::new(true));
+        let resize_observer = {
+            let dirty = Rc::clone(&size_dirty);
+            let closure = Closure::<dyn FnMut(js_sys::Array)>::new(move |_entries| {
+                dirty.set(true);
+            });
+            match ResizeObserver::new(closure.as_ref().unchecked_ref()) {
+                Ok(observer) => {
+                    observer.observe(&player.canvas);
+                    Some((observer, closure))
+                }
+                Err(_) => None,
+            }
+        };
+
         let instance = RuffleInstance {
             core: player.core,
             callstack,
@@ -553,6 +595,9 @@ impl RuffleHandle {
             animation_handler: None,
             animation_handler_id: None,
             background_tick_mode: false,
+            idle_mode: false,
+            size_dirty,
+            resize_observer,
             mouse_move_callback: None,
             mouse_enter_callback: None,
             mouse_leave_callback: None,
@@ -572,6 +617,7 @@ impl RuffleHandle {
             has_focus: false,
             trace_observer: player.trace_observer,
             log_subscriber,
+            #[cfg(feature = "gamepad")]
             pressed_buttons: vec![],
         };
 
@@ -852,20 +898,23 @@ impl RuffleHandle {
             ));
 
             // Create webglcontextlost handler.
-            let js_player_callback = js_player.clone();
-            instance.webglcontextlost_callback = Some(JsCallback::register(
-                &player.canvas,
-                "webglcontextlost",
-                false,
-                move |_js_event: WebGlContextEvent| {
-                    INSTANCES.with(|instances| {
-                        if instances.borrow().len() >= 8 {
-                            let _ = ruffle.remove_instance();
-                            js_player_callback.reload_with_canvas_renderer();
-                        }
-                    });
-                },
-            ));
+            #[cfg(feature = "canvas")]
+            {
+                let js_player_callback = js_player.clone();
+                instance.webglcontextlost_callback = Some(JsCallback::register(
+                    &player.canvas,
+                    "webglcontextlost",
+                    false,
+                    move |_js_event: WebGlContextEvent| {
+                        INSTANCES.with(|instances| {
+                            if instances.borrow().len() >= 8 {
+                                let _ = ruffle.remove_instance();
+                                js_player_callback.reload_with_canvas_renderer();
+                            }
+                        });
+                    },
+                ));
+            }
 
             // Create pageshow event handler.
             let js_player_callback = js_player.clone();
@@ -1122,35 +1171,45 @@ impl RuffleHandle {
     fn tick(self, timestamp: f64) {
         let mut dt = 0.0;
         let mut new_dimensions = None;
+        #[cfg(feature = "gamepad")]
         let mut gamepad_button_events = Vec::new();
         let _ = self.with_instance_mut(|instance| {
-            // Check for canvas resize.
-            let canvas_width = instance.canvas.client_width();
-            let canvas_height = instance.canvas.client_height();
+            // Check for canvas resize only when ResizeObserver signaled a change (or if ResizeObserver
+            // is unavailable) or when devicePixelRatio changed, avoiding per-frame forced layout.
             let device_pixel_ratio = instance.window.device_pixel_ratio(); // Changes via user zooming.
-            if instance.canvas_width != canvas_width
-                || instance.canvas_height != canvas_height
-                || (instance.device_pixel_ratio - device_pixel_ratio).abs() >= f64::EPSILON
+            let dpr_changed =
+                (instance.device_pixel_ratio - device_pixel_ratio).abs() >= f64::EPSILON;
+            if instance.size_dirty.replace(false)
+                || instance.resize_observer.is_none()
+                || dpr_changed
             {
-                // If a canvas resizes, its drawing context will get scaled. You must reset
-                // the width and height attributes of the canvas element to recreate the context.
-                // (NOT the CSS width/height!)
-                instance.canvas_width = canvas_width;
-                instance.canvas_height = canvas_height;
-                instance.device_pixel_ratio = device_pixel_ratio;
+                let canvas_width = instance.canvas.client_width();
+                let canvas_height = instance.canvas.client_height();
+                if instance.canvas_width != canvas_width
+                    || instance.canvas_height != canvas_height
+                    || dpr_changed
+                {
+                    // If a canvas resizes, its drawing context will get scaled. You must reset
+                    // the width and height attributes of the canvas element to recreate the context.
+                    // (NOT the CSS width/height!)
+                    instance.canvas_width = canvas_width;
+                    instance.canvas_height = canvas_height;
+                    instance.device_pixel_ratio = device_pixel_ratio;
 
-                // The actual viewport is scaled by DPI, bigger than CSS pixels.
-                let viewport_width = (f64::from(canvas_width) * device_pixel_ratio) as u32;
-                let viewport_height = (f64::from(canvas_height) * device_pixel_ratio) as u32;
+                    // The actual viewport is scaled by DPI, bigger than CSS pixels.
+                    let viewport_width = (f64::from(canvas_width) * device_pixel_ratio) as u32;
+                    let viewport_height = (f64::from(canvas_height) * device_pixel_ratio) as u32;
 
-                new_dimensions = Some((
-                    instance.canvas.clone(),
-                    viewport_width,
-                    viewport_height,
-                    device_pixel_ratio,
-                ));
+                    new_dimensions = Some((
+                        instance.canvas.clone(),
+                        viewport_width,
+                        viewport_height,
+                        device_pixel_ratio,
+                    ));
+                }
             }
 
+            #[cfg(feature = "gamepad")]
             if let Ok(gamepads) = instance.window.navigator().get_gamepads()
                 && let Some(gamepad) = gamepads.into_iter().next()
                 && let Ok(gamepad) = gamepad.dyn_into::<WebGamepad>()
@@ -1202,8 +1261,8 @@ impl RuffleHandle {
                 }
             }
 
-            // Request next animation frame (skipped in background tick mode).
-            if !instance.background_tick_mode {
+            // Request next animation frame (skipped in background tick mode or idle mode).
+            if !instance.background_tick_mode && !instance.idle_mode {
                 if let Some(handler) = &instance.animation_handler {
                     let id = instance
                         .window
@@ -1226,6 +1285,7 @@ impl RuffleHandle {
 
         // Tick the Ruffle core.
         let _ = self.with_core_mut(|core| {
+            #[cfg(feature = "gamepad")]
             for event in gamepad_button_events {
                 core.handle_event(event);
             }
@@ -1311,6 +1371,33 @@ impl RuffleInstance {
 
 impl Drop for RuffleInstance {
     fn drop(&mut self) {
+        // Cancel the animation handler and detach all DOM listeners before dropping `core`
+        // so that renderer teardown (e.g. WEBGL_lose_context) cannot trigger stale callbacks.
+        if let Some(id) = self.animation_handler_id.take() {
+            self.window
+                .cancel_animation_frame(id.into())
+                .warn_on_error();
+        }
+        if let Some((observer, _closure)) = self.resize_observer.take() {
+            observer.disconnect();
+        }
+        self.animation_handler = None;
+        self.mouse_move_callback = None;
+        self.mouse_enter_callback = None;
+        self.mouse_leave_callback = None;
+        self.mouse_down_callback = None;
+        self.mouse_up_callback = None;
+        self.mouse_wheel_callback = None;
+        self.key_down_callback = None;
+        self.key_up_callback = None;
+        self.paste_callback = None;
+        self.pageshow_callback = None;
+        self.pagehide_callback = None;
+        self.focusin_callback = None;
+        self.focusout_callback = None;
+        self.focus_on_press_callback = None;
+        self.webglcontextlost_callback = None;
+
         self.canvas.remove();
 
         // Stop all audio playing from the instance.
@@ -1318,13 +1405,6 @@ impl Drop for RuffleInstance {
             core.audio_mut().stop_all_sounds();
             core.flush_shared_objects();
         });
-
-        // Cancel the animation handler, if it's still active.
-        if let Some(id) = self.animation_handler_id {
-            self.window
-                .cancel_animation_frame(id.into())
-                .warn_on_error();
-        }
     }
 }
 
@@ -1378,6 +1458,7 @@ fn global_init() {
 
     std::panic::set_hook(Box::new(|info| {
         RUFFLE_GLOBAL_PANIC.call_once(|| {
+            #[cfg(feature = "console_error_panic_hook")]
             console_error_panic_hook::hook(info);
             show_fatal_error(|| JsError::new(&info.to_string()));
         });

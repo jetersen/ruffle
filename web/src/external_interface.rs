@@ -5,17 +5,7 @@ use ruffle_core::external::{
     ExternalInterfaceProvider, FsCommandProvider, Value as ExternalValue, Value,
 };
 use std::collections::BTreeMap;
-use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
-
-#[wasm_bindgen(raw_module = "./ruffle-imports.js")]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = "callExternalInterface")]
-    pub fn call_external_interface(
-        method: &str,
-        values: Box<[JsValue]>,
-    ) -> Result<JsValue, JsValue>;
-}
 
 #[derive(Clone)]
 pub struct JavascriptInterface {
@@ -40,7 +30,10 @@ impl ExternalInterfaceProvider for JavascriptInterface {
             .cloned()
             .map(external_to_js_value)
             .collect::<Vec<_>>();
-        let result = if let Ok(result) = call_external_interface(name, args.into_boxed_slice()) {
+        let result = if let Ok(result) = self
+            .js_player
+            .invoke_external_interface(name, args.into_boxed_slice())
+        {
             js_to_external_value(&result)
         } else {
             ExternalValue::Undefined

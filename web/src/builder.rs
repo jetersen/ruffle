@@ -1,10 +1,12 @@
+#[cfg(feature = "audio")]
+use crate::audio;
 use crate::external_interface::JavascriptInterface;
 use crate::navigator::{OpenUrlMode, WebNavigatorBackend};
 use crate::{
     DeviceFontRenderer, JavascriptPlayer, RUFFLE_GLOBAL_PANIC, RuffleHandle, ScrollingBehavior,
-    SocketProxy, audio, log_adapter, storage, ui,
+    SocketProxy, log_adapter, storage, ui,
 };
-use js_sys::{Promise, RegExp};
+use js_sys::{Function, Promise, RegExp};
 use ruffle_core::backend::audio::{AudioBackend, NullAudioBackend};
 use ruffle_core::backend::storage::{MemoryStorageBackend, StorageBackend};
 use ruffle_core::backend::ui::FontDefinition;
@@ -18,6 +20,7 @@ use ruffle_core::{
 };
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::quality::StageQuality;
+#[cfg(feature = "video")]
 use ruffle_video_external::backend::ExternalVideoBackend;
 use ruffle_web_common::JsResult;
 use std::any::Any;
@@ -26,6 +29,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::rc::Rc;
 use std::str::FromStr;
+#[cfg(all(feature = "webgpu", target_family = "wasm"))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::Registry;
@@ -33,6 +38,12 @@ use tracing_subscriber::layer::{Layered, SubscriberExt};
 use tracing_wasm::{WASMLayer, WASMLayerConfigBuilder};
 use wasm_bindgen::prelude::*;
 use web_sys::{HtmlCanvasElement, HtmlElement};
+
+#[cfg(all(feature = "webgpu", target_family = "wasm"))]
+thread_local! {
+    static SHARED_WEBGPU_DESCRIPTORS: RefCell<Option<Weak<ruffle_render_wgpu::descriptors::Descriptors>>> =
+        const { RefCell::new(None) };
+}
 
 #[wasm_bindgen(inspectable)]
 #[derive(Debug, Clone)]
@@ -68,6 +79,7 @@ pub struct RuffleInstanceBuilder {
     pub(crate) url_rewrite_rules: Vec<(RegExp, String)>,
     pub(crate) scrolling_behavior: ScrollingBehavior,
     pub(crate) device_font_renderer: DeviceFontRenderer,
+    pub(crate) fetch_handler: Option<Function>,
 }
 
 impl Default for RuffleInstanceBuilder {
@@ -108,6 +120,7 @@ impl Default for RuffleInstanceBuilder {
             url_rewrite_rules: vec![],
             scrolling_behavior: ScrollingBehavior::Smart,
             device_font_renderer: DeviceFontRenderer::Embedded,
+            fetch_handler: None,
         }
     }
 }
@@ -360,6 +373,11 @@ impl RuffleInstanceBuilder {
         };
     }
 
+    #[wasm_bindgen(js_name = "setFetchHandler")]
+    pub fn set_fetch_handler(&mut self, handler: Option<Function>) {
+        self.fetch_handler = handler;
+    }
+
     // TODO: This should be split into two methods that either load url or load data
     // Right now, that's done immediately afterwards in TS
     pub fn build(&self, parent: HtmlElement, js_player: JavascriptPlayer) -> Promise {
@@ -547,13 +565,20 @@ impl RuffleInstanceBuilder {
                             .dyn_into()
                             .map_err(|_| "Expected HtmlCanvasElement")?;
 
-                        match ruffle_render_wgpu::backend::WgpuRenderBackend::for_canvas(
+                        let shared = SHARED_WEBGPU_DESCRIPTORS
+                            .with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+                        match ruffle_render_wgpu::backend::WgpuRenderBackend::for_canvas_with_shared_descriptors(
                             canvas.clone(),
                             true,
+                            shared,
                         )
                         .await
                         {
                             Ok(renderer) => {
+                                let weak = Arc::downgrade(renderer.descriptors());
+                                SHARED_WEBGPU_DESCRIPTORS.with(|slot| {
+                                    *slot.borrow_mut() = Some(weak);
+                                });
                                 return Ok((Box::new(renderer), canvas));
                             }
                             Err(error) => {
@@ -628,16 +653,19 @@ impl RuffleInstanceBuilder {
         Err("Unable to create renderer".into())
     }
 
+    #[allow(unused_variables)]
     pub fn create_audio_backend(
         &self,
         log_subscriber: Arc<Layered<WASMLayer, Registry>>,
     ) -> Box<dyn AudioBackend> {
-        if let Ok(audio) = audio::WebAudioBackend::new(log_subscriber) {
-            Box::new(audio)
-        } else {
+        #[cfg(feature = "audio")]
+        {
+            if let Ok(audio) = audio::WebAudioBackend::new(log_subscriber) {
+                return Box::new(audio);
+            }
             tracing::error!("Unable to create audio backend. No audio will be played.");
-            Box::new(NullAudioBackend::new())
         }
+        Box::new(NullAudioBackend::new())
     }
 
     pub fn create_navigator(
@@ -654,6 +682,7 @@ impl RuffleInstanceBuilder {
             self.open_url_mode,
             self.socket_proxy.clone(),
             self.credential_allow_list.clone(),
+            self.fetch_handler.clone(),
         )
     }
 
@@ -693,17 +722,22 @@ impl RuffleInstanceBuilder {
         let trace_observer: Rc<RefCell<JsValue>> = Rc::new(RefCell::new(JsValue::UNDEFINED));
         let use_canvas_font_renderer =
             matches!(self.device_font_renderer, DeviceFontRenderer::Canvas);
-        let core = builder
+        let builder = builder
             .with_log(log_adapter::WebLogBackend::new(trace_observer.clone()))
             .with_ui(ui::WebUiBackend::new(
                 js_player.clone(),
                 &canvas,
                 use_canvas_font_renderer,
-            ))
+            ));
+
+        #[cfg(feature = "video")]
+        let builder = builder
             // `ExternalVideoBackend` has an internal `SoftwareVideoBackend` that it uses for any non-H.264 video.
             .with_video(ExternalVideoBackend::new_with_webcodecs(
                 log_subscriber.clone(),
-            ))
+            ));
+
+        let core = builder
             .with_letterbox(self.letterbox)
             .with_max_execution_duration(self.max_execution_duration)
             .with_player_version(self.player_version)
