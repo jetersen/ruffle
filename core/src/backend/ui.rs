@@ -4,10 +4,10 @@ use crate::{
     font::{FontFileData, FontQuery, FontRenderer},
 };
 use chrono::{DateTime, Utc};
-pub use fluent_templates::LanguageIdentifier;
-use fluent_templates::loader::langid;
 use ruffle_macros::Avm2Enum;
 use std::{any::Any, borrow::Cow};
+pub use unic_langid::LanguageIdentifier;
+use unic_langid::langid;
 use url::Url;
 
 pub type FullscreenError = Cow<'static, str>;

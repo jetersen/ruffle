@@ -3,8 +3,8 @@ use crate::context::UpdateContext;
 use crate::player::PlayerRuntime;
 use bitflags::bitflags;
 use core::fmt;
-use fluent_templates::{LanguageIdentifier, langid};
 use ruffle_macros::{Avm1Enum, Avm2Enum};
+use unic_langid::{LanguageIdentifier, langid};
 
 /// Available cpu architectures
 pub enum CpuArchitecture {

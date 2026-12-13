@@ -2,19 +2,23 @@
 
 use std::cell::Cell;
 use std::fmt;
+#[cfg(feature = "audio")]
 use std::io::Cursor;
 
 use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Gc, Lock, Mutation};
+#[cfg(feature = "audio")]
 use id3::Tag;
 use ruffle_macros::istr;
 
+#[cfg(feature = "audio")]
+use crate::avm1::ArrayBuilder;
 use crate::avm1::activation::Activation;
 use crate::avm1::clamp::Clamp;
 use crate::avm1::error::Error;
 use crate::avm1::function::FunctionObject;
 use crate::avm1::property_decl::{DeclContext, PropertyOrder, StaticDeclarations, SystemClass};
-use crate::avm1::{ArrayBuilder, Attribute, ExecutionReason, NativeObject, Object, Value};
+use crate::avm1::{Attribute, ExecutionReason, NativeObject, Object, Value};
 use crate::backend::audio::{SoundHandle, SoundInstanceHandle};
 use crate::backend::navigator::Request;
 use crate::character::Character;
@@ -290,6 +294,7 @@ impl<'gc> Sound<'gc> {
         self.external().is_some()
     }
 
+    #[cfg(feature = "audio")]
     pub fn load_id3(
         self,
         activation: &mut Activation<'_, 'gc>,
@@ -370,6 +375,16 @@ impl<'gc> Sound<'gc> {
             activation,
             ExecutionReason::Special,
         );
+        Ok(())
+    }
+
+    #[cfg(not(feature = "audio"))]
+    pub fn load_id3(
+        self,
+        _activation: &mut Activation<'_, 'gc>,
+        _sound_object: Object<'gc>,
+        _bytes: &[u8],
+    ) -> Result<(), Error<'gc>> {
         Ok(())
     }
 }

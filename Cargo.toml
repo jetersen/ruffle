@@ -117,6 +117,7 @@ indexmap = "2.13.0"
 fnv = "1.0.7"
 hashbrown = "0.17.1"
 fluent-templates = "0.15.1"
+unic-langid = { version = "0.9.6", features = ["macros"] }
 lzma-rs = "0.3.0"
 tempfile = "3.27.0"
 tracing-wasm = "0.2.1"

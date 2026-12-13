@@ -1,7 +1,9 @@
 //! Object representation for sounds
 
+#[cfg(feature = "audio")]
 use crate::avm2::Avm2;
 use crate::avm2::Error;
+#[cfg(feature = "audio")]
 use crate::avm2::EventObject;
 use crate::avm2::activation::Activation;
 use crate::avm2::globals::slots::flash_media_id3info as id3_slots;
@@ -10,6 +12,7 @@ use crate::avm2::object::{ClassObject, Object, TObject};
 use crate::backend::audio::{AudioManager, SoundHandle};
 use crate::context::UpdateContext;
 use crate::display_object::SoundTransform;
+#[cfg(feature = "audio")]
 use crate::string::AvmString;
 use core::fmt;
 use gc_arena::barrier::unlock;
@@ -17,9 +20,11 @@ use gc_arena::{
     Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable,
     lock::{Lock, RefLock},
 };
+#[cfg(feature = "audio")]
 use id3::{Tag, TagLike};
 use ruffle_common::utils::HasPrefixField;
 use std::cell::Cell;
+#[cfg(feature = "audio")]
 use std::io::Cursor;
 use swf::SoundInfo;
 
@@ -190,6 +195,7 @@ impl<'gc> SoundObject<'gc> {
         unlock!(Gc::write(mc, self.0), SoundObjectData, id3).set(id3);
     }
 
+    #[cfg(feature = "audio")]
     pub fn read_and_call_id3_event(self, activation: &mut Activation<'_, 'gc>, bytes: &[u8]) {
         let id3 = activation
             .avm2()
@@ -264,6 +270,28 @@ impl<'gc> SoundObject<'gc> {
             let id3_evt = EventObject::bare_default_event(activation.context, "id3");
             Avm2::dispatch_event(activation.context, id3_evt, self.into());
         }
+    }
+
+    #[cfg(not(feature = "audio"))]
+    pub fn read_and_call_id3_event(self, activation: &mut Activation<'_, 'gc>, _bytes: &[u8]) {
+        let _ = (
+            id3_slots::ALBUM,
+            id3_slots::ARTIST,
+            id3_slots::COMMENT,
+            id3_slots::GENRE,
+            id3_slots::SONG_NAME,
+            id3_slots::TRACK,
+            id3_slots::YEAR,
+        );
+        let id3 = activation
+            .avm2()
+            .classes()
+            .id3info
+            .construct(activation, &[])
+            .expect("failed to construct ID3Info object")
+            .as_object()
+            .unwrap();
+        self.set_id3(activation.gc(), Some(id3));
     }
 }
 

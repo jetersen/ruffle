@@ -7,6 +7,7 @@ use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
 use crate::avm2_stub_getter;
 use crate::display_object::SoundTransform;
+#[cfg(feature = "audio")]
 use std::{
     ops::Deref,
     sync::{Arc, LazyLock},
@@ -106,6 +107,7 @@ pub fn compute_spectrum<'gc>(
     let fft = args.get_bool(1);
     let stretch = args.get_i32(2);
 
+    #[cfg(feature = "audio")]
     if fft {
         // Flash Player appears to do a 2048-long FFT with only the first 512 samples filled in...
         static FFT: LazyLock<Arc<dyn realfft::RealToComplex<f32>>> =
@@ -149,6 +151,8 @@ pub fn compute_spectrum<'gc>(
             *h = [postproc(ol.re), postproc(or.re)];
         }
     }
+    #[cfg(not(feature = "audio"))]
+    let _ = fft;
 
     // A stretch factor of 0 appears to be "special" in that it squishes the
     // 512 used input values (both with or without FFT) of each channel into

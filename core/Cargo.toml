@@ -24,7 +24,7 @@ tracing = { workspace = true }
 ruffle_common = { path = "common" }
 ruffle_macros = { path = "macros" }
 naga-agal = { path = "../render/naga-agal" }
-ruffle_render = { path = "../render", features = ["tessellator"] }
+ruffle_render = { path = "../render" }
 ruffle_video = { path = "../video" }
 ruffle_wstr = { path = "../wstr" }
 swf = { path = "../swf" }
@@ -51,10 +51,11 @@ symphonia = { version = "0.5.5", default-features = false, optional = true }
 enumset = "1.1.13"
 bytemuck = { workspace = true, features = ["derive"] }
 clap = { workspace = true, optional=true }
-realfft = "3.5.0"
+realfft = { version = "3.5.0", optional = true }
 hashbrown = { workspace = true }
 scopeguard = "1.2.0"
-fluent-templates = { workspace = true }
+fluent-templates = { workspace = true, optional = true }
+unic-langid = { workspace = true }
 egui = { workspace = true, optional = true }
 egui_extras = { workspace = true, default-features = false, optional = true }
 png = { workspace = true, optional = true }
@@ -65,7 +66,7 @@ enum-map = { workspace = true }
 ttf-parser = "0.25"
 num-bigint = "0.4"
 unicode-segmentation = "1.13.3"
-id3 = "1.17.0"
+id3 = { version = "1.17.0", optional = true }
 either = "1.16.0"
 chardetng = "1.0.0"
 tracy-client = { version = "0.18.4", optional = true, default-features = false }
@@ -79,7 +80,8 @@ workspace = true
 version = "0.4.70"
 
 [features]
-default = []
+default = ["fluent"]
+fluent = ["dep:fluent-templates"]
 lzma = ["lzma-rs", "swf/lzma"]
 avm2_debug = []
 tracy_avm = ["dep:tracy-client"]
@@ -87,7 +89,7 @@ timeline_debug = []
 mp3 = ["symphonia", "symphonia/mp3"]
 aac = ["symphonia", "symphonia/aac"]
 nellymoser = ["nellymoser-rs"]
-audio = ["dasp"]
+audio = ["dasp", "dep:realfft", "dep:id3"]
 known_stubs = ["linkme", "serde"]
 default_compatibility_rules = []
 egui = ["dep:egui", "dep:egui_extras", "png"]
