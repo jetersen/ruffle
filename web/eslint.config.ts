@@ -74,9 +74,19 @@ export default tseslint.config(
         },
     },
     {
-        files: ["packages/core/src/**", "packages/selfhosted/js/**"],
+        files: [
+            "packages/core/src/**",
+            "packages/msp-internal/src/**",
+            "packages/selfhosted/js/**",
+        ],
         languageOptions: {
             globals: globals.browser,
+        },
+    },
+    {
+        files: ["packages/msp-internal/tools/**"],
+        languageOptions: {
+            globals: globals.node,
         },
     },
     {

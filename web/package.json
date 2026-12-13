@@ -12,6 +12,7 @@
         "./packages/core",
         "./packages/demo",
         "./packages/extension",
+        "./packages/msp-internal",
         "./packages/selfhosted"
     ],
     "devDependencies": {

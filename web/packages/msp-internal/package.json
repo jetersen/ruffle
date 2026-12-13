@@ -1,0 +1,42 @@
+{
+    "name": "ruffle-msp-internal",
+    "type": "module",
+    "version": "0.8.0",
+    "description": "Slim Ruffle WASM + Blazor-friendly JS interop wrapper for MSP internal tools",
+    "license": "(MIT OR Apache-2.0)",
+    "private": true,
+    "main": "dist/msp-internal/index.js",
+    "types": "dist/types/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/types/index.d.ts",
+            "import": "./dist/msp-internal/index.js"
+        },
+        "./silent": {
+            "types": "./dist/types/index.d.ts",
+            "import": "./dist/msp-internal-silent/index.js"
+        }
+    },
+    "files": [
+        "dist/"
+    ],
+    "scripts": {
+        "build": "node tools/build.ts",
+        "build:audio": "node tools/build.ts --profile=msp-internal",
+        "build:silent": "node tools/build.ts --profile=msp-internal-silent",
+        "test": "mocha",
+        "checkTypes": "tsc --noemit && tsc --noemit -p tools"
+    },
+    "devDependencies": {
+        "@tsconfig/strictest": "^2.0.9",
+        "@types/chai": "^5.2.3",
+        "@types/jsdom": "^30.0.0",
+        "@types/mocha": "^10.0.10",
+        "chai": "^6.3.0",
+        "esbuild": "^0.28.2",
+        "jsdom": "^31.0.1",
+        "mocha": "^12.0.3",
+        "typescript": "^6.0.3"
+    },
+    "sideEffects": false
+}
