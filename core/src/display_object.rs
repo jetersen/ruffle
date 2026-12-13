@@ -2469,8 +2469,8 @@ pub trait TDisplayObject<'gc>:
                 let domain = context
                     .library
                     .library_for_movie(self.movie())
-                    .unwrap()
-                    .avm2_domain();
+                    .map(|lib| lib.avm2_domain())
+                    .unwrap_or_else(|| context.avm2.stage_domain());
 
                 let mut activation = Avm2Activation::from_domain(context, domain);
                 let multiname = Avm2Multiname::new(activation.avm2().find_public_namespace(), name);

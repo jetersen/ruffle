@@ -250,8 +250,15 @@ impl<'gc> LoaderInfoObject<'gc> {
                     Avm2::dispatch_event(context, http_status_evt, self.into());
                 }
 
+                #[cfg(feature = "profile")]
+                let t_complete = web_time::Instant::now();
                 let complete_evt = EventObject::bare_default_event(context, "complete");
                 Avm2::dispatch_event(context, complete_evt, self.into());
+                #[cfg(feature = "profile")]
+                crate::player::tick_profile_add(|p| {
+                    p.loader_complete_count += 1;
+                    p.loader_complete_ns += t_complete.elapsed().as_nanos() as u64;
+                });
                 return true;
             }
             return false;
@@ -313,6 +320,12 @@ impl<'gc> LoaderInfoObject<'gc> {
         // Remove the Loader's content element if it exists.
         if let Some(child) = content {
             loader.remove_child(context, child);
+            // `LoaderDisplay` is an AVM2 container, so `remove_child_directly` skips
+            // `avm1_unload` when unloading an AVM1 child SWF. Explicitly unload AVM1
+            // content here so `avm1.clip_exec_list` stops rooting `child -> loader_info -> loader`.
+            if !child.movie().is_action_script_3() {
+                child.avm1_unload(context);
+            }
         }
     }
 }

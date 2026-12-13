@@ -46,6 +46,28 @@ pub trait RenderBackend: Any {
         self.register_shape(shape, bitmap_source)
     }
 
+    /// Optional fast-path lookup for a shape previously registered under `(movie_uid, character_id)`.
+    ///
+    /// Backends that cache resolution-independent shapes (such as `ruffle_render_cpu2d`) can
+    /// return an existing `ShapeHandle` immediately without the caller running
+    /// `DistilledShape::from(&swf::Shape)` edge-loop distillation.
+    fn lookup_cached_shape(&mut self, _cache_key: (u64, u16), _scale: f32) -> Option<ShapeHandle> {
+        None
+    }
+
+    /// Register a shape while associating it with `(movie_uid, character_id)` for future
+    /// `lookup_cached_shape` fast-path hits. Backends that do not override this simply
+    /// delegate to `register_shape_with_scale`.
+    fn register_shape_cached(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        scale: f32,
+        _cache_key: (u64, u16),
+    ) -> ShapeHandle {
+        self.register_shape_with_scale(shape, bitmap_source, scale)
+    }
+
     fn render_offscreen(
         &mut self,
         handle: BitmapHandle,

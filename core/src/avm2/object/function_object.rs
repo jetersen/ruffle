@@ -26,6 +26,18 @@ pub struct FunctionObject<'gc>(pub Gc<'gc, FunctionObjectData<'gc>>);
 #[collect(no_drop)]
 pub struct FunctionObjectWeak<'gc>(pub GcWeak<'gc, FunctionObjectData<'gc>>);
 
+impl<'gc> FunctionObjectWeak<'gc> {
+    pub fn upgrade(self, mc: &Mutation<'gc>) -> Option<FunctionObject<'gc>> {
+        self.0.upgrade(mc).map(FunctionObject)
+    }
+}
+
+impl<'gc> FunctionObject<'gc> {
+    pub fn downgrade(self) -> FunctionObjectWeak<'gc> {
+        FunctionObjectWeak(Gc::downgrade(self.0))
+    }
+}
+
 impl fmt::Debug for FunctionObject<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FunctionObject")

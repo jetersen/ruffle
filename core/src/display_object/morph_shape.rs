@@ -235,10 +235,17 @@ impl<'gc> MorphShapeShared<'gc> {
         if let Some(handle) = frame.shape_handle.clone() {
             handle
         } else {
-            let library = context.library.library_for_movie(self.movie).unwrap();
+            let movie_source;
+            let source: &dyn ruffle_render::bitmap::BitmapSource =
+                if let Some(library) = context.library.library_for_movie(self.movie) {
+                    movie_source = MovieLibrarySource { library };
+                    &movie_source
+                } else {
+                    &ruffle_render::backend::null::NullBitmapSource
+                };
             let handle = context
                 .renderer
-                .register_shape((&frame.shape).into(), &MovieLibrarySource { library });
+                .register_shape((&frame.shape).into(), source);
             frame.shape_handle = Some(handle.clone());
             handle
         }

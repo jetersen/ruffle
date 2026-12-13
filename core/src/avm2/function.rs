@@ -86,6 +86,18 @@ impl<'gc> BoundMethod<'gc> {
         self.method
     }
 
+    pub(crate) fn debug_scope(&self) -> ScopeChain<'gc> {
+        self.scope
+    }
+
+    pub(crate) fn debug_bound_receiver(&self) -> Option<Value<'gc>> {
+        self.bound_receiver
+    }
+
+    pub(crate) fn debug_bound_superclass(&self) -> Option<ClassObject<'gc>> {
+        self.bound_superclass
+    }
+
     pub fn debug_full_name(&self) -> WString {
         let mut output = WString::new();
         display_function(&mut output, self.as_method());

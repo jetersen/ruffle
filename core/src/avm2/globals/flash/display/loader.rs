@@ -19,8 +19,9 @@ use crate::avm2::{Error, Object};
 use crate::avm2_stub_method;
 use crate::backend::navigator::{NavigationMethod, Request};
 use crate::config::NetworkingAccessMode;
-use crate::display_object::LoaderDisplay;
-use crate::display_object::MovieClip;
+use crate::display_object::{
+    DisplayObject, LoaderDisplay, MovieClip, TDisplayObject, TDisplayObjectContainer,
+};
 use crate::loader::LoadManager;
 use crate::loader::MovieLoaderVMData;
 use crate::tag_utils::{SwfMovie, SwfMovieData};
@@ -338,11 +339,114 @@ pub fn unload<'gc>(
     Ok(Value::Undefined)
 }
 
+fn is_movie_on_stage<'gc>(stage: DisplayObject<'gc>, movie_ptr: *const SwfMovieData) -> bool {
+    let mut stack: Vec<DisplayObject<'gc>> = vec![stage];
+    while let Some(object) = stack.pop() {
+        if std::ptr::eq(object.movie().as_ptr(), movie_ptr) {
+            return true;
+        }
+        if let Some(mask) = object.masker() {
+            stack.push(mask);
+        }
+        if let Some(container) = object.as_container() {
+            stack.extend(container.iter_render_list());
+        } else if let Some(button) = object.as_avm2_button() {
+            for state in [
+                swf::ButtonState::UP,
+                swf::ButtonState::OVER,
+                swf::ButtonState::DOWN,
+                swf::ButtonState::HIT_TEST,
+            ] {
+                if let Some(child) = button.get_state_child(state) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Immediately evicts an unloaded child SWF's `MovieLibrary`, AVM2 symbol-class entries, and
+/// detached `OrphanManager` entries when no display object on stage or active loader still
+/// references `old_movie` (~10 µs, no GC pause).
+fn evict_movie_if_unused<'gc>(
+    context: &mut crate::context::UpdateContext<'gc>,
+    old_movie: SwfMovie<'gc>,
+) {
+    if !SwfMovie::ptr_eq(&old_movie, context.root_swf)
+        && !context.load_manager.contains_movie(old_movie.as_ptr())
+        && !is_movie_on_stage(context.stage.into(), old_movie.as_ptr())
+    {
+        let mc = context.gc();
+        context
+            .orphan_manager
+            .remove_orphans_for_movie(old_movie, mc);
+        context.library.evict_movie(old_movie);
+        if !old_movie.is_action_script_3() {
+            context.avm1.prune_removed_clips(mc);
+        }
+    }
+}
+
 pub fn unload_and_stop<'gc>(
     activation: &mut Activation<'_, 'gc>,
     this: Value<'gc>,
     args: FunctionArgs<'_, 'gc>,
 ) -> Result<Value<'gc>, Error<'gc>> {
     avm2_stub_method!(activation, "flash.display.Loader", "unloadAndStop");
-    unload(activation, this, args)
+    let mut root_to_stop = None;
+    let mut unloaded_movie = None;
+    if let Some(obj) = this.as_object() {
+        root_to_stop = obj
+            .as_display_object()
+            .and_then(|dobj| dobj.as_container())
+            .and_then(|container| container.child_by_index(0));
+
+        if let Some(loader_info) = obj
+            .get_slot(loader_slots::_CONTENT_LOADER_INFO)
+            .as_object()
+            .and_then(|o| o.as_loader_info_object())
+            && let LoaderStream::Swf(stream_movie, stream_content) = loader_info.loader_stream()
+        {
+            unloaded_movie = Some(stream_movie);
+            // If the loaded content was previously reparented out of the Loader and later detached
+            // (`parent().is_none()`), still stop/unload it so it does not keep ticking or remain on
+            // `avm1.clip_exec_list`.
+            if root_to_stop.is_none() && stream_content.parent().is_none() {
+                root_to_stop = Some(stream_content);
+            }
+        }
+
+        if let Some(content) = root_to_stop {
+            if unloaded_movie.is_none() {
+                unloaded_movie = Some(content.movie());
+            }
+            // Recursively stop timelines in the unloaded subtree so detached MovieClips
+            // do not keep advancing frames as orphans before GC collects them.
+            let mut stack = vec![content];
+            while let Some(child) = stack.pop() {
+                if let Some(mc) = child.as_movie_clip() {
+                    mc.stop(activation.context);
+                }
+                if let Some(c) = child.as_container() {
+                    stack.extend(c.iter_render_list());
+                }
+            }
+            if !content.movie().is_action_script_3() {
+                content.avm1_unload(activation.context);
+            }
+        }
+    }
+    let res = unload(activation, this, args);
+
+    if let Some(content) = root_to_stop
+        && content.parent().is_none()
+    {
+        activation.context.orphan_manager.remove_orphan_obj(content);
+    }
+    if let Some(old_movie) = unloaded_movie {
+        evict_movie_if_unused(activation.context, old_movie);
+    }
+
+    res
 }

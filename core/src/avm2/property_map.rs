@@ -40,6 +40,18 @@ impl<'gc, V> PropertyMap<'gc, V> {
         Self(Default::default())
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     pub fn get(&self, name: QName<'gc>) -> Option<&V> {
         self.0.get(&name.local_name()).iter().find_map(|v| {
             v.iter()

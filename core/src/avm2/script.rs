@@ -21,7 +21,7 @@ use gc_arena::lock::OnceLock;
 use gc_arena::{Collect, Gc, Mutation};
 use std::cell::Cell;
 use std::fmt::Debug;
-use std::rc::Rc;
+use std::sync::Arc;
 use swf::avm2::types::{
     AbcFile, Index, Method as AbcMethod, Multiname as AbcMultiname, Namespace as AbcNamespace,
     Script as AbcScript,
@@ -54,7 +54,7 @@ struct TranslationUnitData<'gc> {
 
     /// The ABC file that all of the following loaded data comes from.
     #[collect(require_static)]
-    abc: Rc<AbcFile>,
+    abc: Arc<AbcFile>,
 
     /// All classes loaded from the ABC's class list.
     classes: Box<[OnceLock<Class<'gc>>]>,
@@ -85,7 +85,7 @@ impl<'gc> TranslationUnit<'gc> {
     /// Construct a new `TranslationUnit` for a given ABC file intended to
     /// execute within a particular domain.
     pub fn from_abc(
-        abc: AbcFile,
+        abc: Arc<AbcFile>,
         domain: Domain<'gc>,
         name: Option<AvmString<'gc>>,
         movie: SwfMovie<'gc>,
@@ -102,7 +102,7 @@ impl<'gc> TranslationUnit<'gc> {
             namespaces: repeat_n(OnceLock::new(), abc.constant_pool.namespaces.len() + 1).collect(),
             multinames: repeat_n(OnceLock::new(), abc.constant_pool.multinames.len() + 1).collect(),
             movie,
-            abc: Rc::new(abc),
+            abc,
         };
 
         Self(Gc::new(mc, this))
@@ -137,20 +137,40 @@ impl<'gc> TranslationUnit<'gc> {
         self.0.domain
     }
 
+    pub(crate) fn debug_as_ptr(self) -> *const () {
+        Gc::as_ptr(self.0).cast()
+    }
+
+    pub(crate) fn debug_loaded_classes(self) -> Vec<Class<'gc>> {
+        self.0
+            .classes
+            .iter()
+            .filter_map(|c| c.get().copied())
+            .collect()
+    }
+
+    pub(crate) fn debug_loaded_scripts(self) -> Vec<Script<'gc>> {
+        self.0
+            .scripts
+            .iter()
+            .filter_map(|s| s.get().copied())
+            .collect()
+    }
+
     // Retrieve the name associated with the original `DoAbc2` tag
     pub fn name(self) -> Option<AvmString<'gc>> {
         self.0.name
     }
 
     /// Retrieve the underlying `AbcFile` for this translation unit.
-    pub fn abc(self) -> Rc<AbcFile> {
+    pub fn abc(self) -> Arc<AbcFile> {
         self.0.abc.clone()
     }
 
     /// Determines whether this `TranslationUnit` and the provided
-    /// `TranslationUnit` come from the same `AbcFile`.
+    /// `TranslationUnit` come from the same loaded ABC translation unit.
     pub fn same_abc(self, other: TranslationUnit<'gc>) -> bool {
-        Rc::ptr_eq(&self.0.abc, &other.0.abc)
+        Gc::ptr_eq(self.0, other.0)
     }
 
     pub fn movie(self) -> SwfMovie<'gc> {

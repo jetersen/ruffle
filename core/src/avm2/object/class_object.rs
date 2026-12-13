@@ -137,7 +137,18 @@ impl<'gc> ClassObject<'gc> {
         class: Class<'gc>,
         superclass_object: Option<ClassObject<'gc>>,
     ) -> Self {
-        let class_object = Self::from_class_minimal(activation, class, superclass_object);
+        let scope = activation.create_scopechain();
+        Self::from_class_partial_with_scope(activation, class, superclass_object, scope)
+    }
+
+    fn from_class_partial_with_scope(
+        activation: &mut Activation<'_, 'gc>,
+        class: Class<'gc>,
+        superclass_object: Option<ClassObject<'gc>>,
+        scope: ScopeChain<'gc>,
+    ) -> Self {
+        let class_object =
+            Self::from_class_minimal_with_scope(activation, class, superclass_object, scope);
 
         let class_proto = class_object.allocate_prototype(activation.context, superclass_object);
         class_object.link_prototype(activation.context, class_proto);
@@ -167,11 +178,19 @@ impl<'gc> ClassObject<'gc> {
         class: Class<'gc>,
         superclass_object: Option<ClassObject<'gc>>,
     ) -> Self {
+        let scope = activation.create_scopechain();
+        Self::from_class_minimal_with_scope(activation, class, superclass_object, scope)
+    }
+
+    fn from_class_minimal_with_scope(
+        activation: &mut Activation<'_, 'gc>,
+        class: Class<'gc>,
+        superclass_object: Option<ClassObject<'gc>>,
+        scope: ScopeChain<'gc>,
+    ) -> Self {
         let c_class = class
             .c_class()
             .expect("Can only call ClassObject::from_class on i_classes");
-
-        let scope = activation.create_scopechain();
 
         let mc = activation.gc();
 
@@ -662,6 +681,52 @@ impl<'gc> ClassObject<'gc> {
             .insert(param, cls);
     }
 
+    pub(crate) fn debug_applications(
+        &self,
+    ) -> std::cell::Ref<'_, FnvHashMap<Option<Class<'gc>>, ClassObject<'gc>>> {
+        self.0.applications.borrow()
+    }
+
+    pub(crate) fn debug_application_names(self) -> Vec<String> {
+        self.0
+            .applications
+            .borrow()
+            .keys()
+            .map(|k| {
+                k.map(|c| {
+                    c.name()
+                        .to_qualified_name_no_mc()
+                        .to_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| "*".to_string())
+            })
+            .collect()
+    }
+
+    pub(crate) fn debug_clear_applications(self, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.0), ClassObjectData, applications)
+            .borrow_mut()
+            .clear();
+    }
+
+    pub(crate) fn debug_remove_application_by_name(self, mc: &Mutation<'gc>, name: &str) -> bool {
+        let mut apps = unlock!(Gc::write(mc, self.0), ClassObjectData, applications).borrow_mut();
+        let before = apps.len();
+        apps.retain(|k, _| {
+            let n = k
+                .map(|c| {
+                    c.name()
+                        .to_qualified_name_no_mc()
+                        .to_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| "*".to_string());
+            n != name
+        });
+        apps.len() < before
+    }
+
     /// Parametrize this class. This does not check to ensure that this class is generic.
     pub fn parametrize(
         &self,
@@ -685,8 +750,15 @@ impl<'gc> ClassObject<'gc> {
         // main example: Vector.<Object>.prototype === Vector.<*>.prototype
 
         let vector_star_cls = activation.avm2().classes().object_vector;
-        let class_object =
-            Self::from_class_partial(activation, parameterized_class, Some(vector_star_cls));
+        // Use `Vector.<*>`'s playerglobals scope rather than the caller's live activation
+        // scope so parameterized `Vector.<T>` classes cached on `generic_vector` never
+        // capture and pin transient caller `this`/activation objects or child SWF domains.
+        let class_object = Self::from_class_partial_with_scope(
+            activation,
+            parameterized_class,
+            Some(vector_star_cls),
+            vector_star_cls.class_scope(),
+        );
 
         unlock!(
             Gc::write(activation.gc(), self.0),

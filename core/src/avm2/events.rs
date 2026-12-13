@@ -267,6 +267,60 @@ impl<'gc> DispatchList<'gc> {
         false
     }
 
+    /// Determine if there are any listeners for `event` matching `use_capture` (read-only).
+    pub fn has_event_listener_for_phase(
+        &self,
+        event: &crate::string::WStr,
+        use_capture: bool,
+    ) -> bool {
+        if let Some(event_sheaf) = self.0.get(event) {
+            for set in event_sheaf.values() {
+                if set.iter().any(|eh| eh.use_capture == use_capture) {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Determine if there are any listeners for `event` in any phase (read-only, zero-alloc key).
+    pub fn has_event_listener_wstr(&self, event: &crate::string::WStr) -> bool {
+        if let Some(event_sheaf) = self.0.get(event) {
+            for set in event_sheaf.values() {
+                if !set.is_empty() {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    /// Yield the event handlers on this dispatch list for a given event without mutating the map.
+    pub fn iter_event_handlers_ref<'a>(
+        &'a self,
+        event: AvmString<'gc>,
+        use_capture: bool,
+    ) -> impl 'a + Iterator<Item = FunctionObject<'gc>> {
+        self.get_event(event)
+            .into_iter()
+            .flat_map(|sheaf| sheaf.iter().rev())
+            .flat_map(|(_p, v)| v.iter())
+            .filter(move |eh| eh.use_capture == use_capture)
+            .map(|eh| eh.handler)
+    }
+
+    pub(crate) fn iter_all_handlers(
+        &self,
+    ) -> impl Iterator<Item = (AvmString<'gc>, FunctionObject<'gc>)> + '_ {
+        self.0.iter().flat_map(|(&event, sheaf)| {
+            sheaf
+                .values()
+                .flat_map(move |handlers| handlers.iter().map(move |eh| (event, eh.handler)))
+        })
+    }
+
     /// Yield the event handlers on this dispatch list for a given event.
     ///
     /// Event handlers will be yielded in the order they are intended to be
@@ -350,6 +404,32 @@ pub fn parent_of(target: Object<'_>) -> Option<Object<'_>> {
     None
 }
 
+/// Fast read-only check whether `dispatcher` has any listener for `event` in the specified phase.
+#[inline]
+pub fn object_has_event_listener(
+    dispatcher: Object<'_>,
+    event: &crate::string::WStr,
+    use_capture: bool,
+) -> bool {
+    let Some(dispatch_list) = dispatcher.get_slot(slots::DISPATCH_LIST).as_object() else {
+        return false;
+    };
+    dispatch_list
+        .as_dispatch()
+        .is_some_and(|dl| dl.has_event_listener_for_phase(event, use_capture))
+}
+
+/// Fast read-only check whether `dispatcher` has any listener (capture or bubble/target) for `event`.
+#[inline]
+pub fn object_has_any_event_listener(dispatcher: Object<'_>, event: &crate::string::WStr) -> bool {
+    let Some(dispatch_list) = dispatcher.get_slot(slots::DISPATCH_LIST).as_object() else {
+        return false;
+    };
+    dispatch_list
+        .as_dispatch()
+        .is_some_and(|dl| dl.has_event_listener_wstr(event))
+}
+
 /// Call all of the event handlers on a given target.
 ///
 /// The `target` is the current target of the `event`. `event` must be a valid
@@ -364,31 +444,31 @@ fn dispatch_event_to_target<'gc>(
     event: EventObject<'gc>,
     simulate_dispatch: bool,
 ) {
-    let dispatch_list = dispatcher.get_slot(slots::DISPATCH_LIST).as_object();
-
-    if dispatch_list.is_none() {
+    let Some(dispatch_list) = dispatcher.get_slot(slots::DISPATCH_LIST).as_object() else {
         // Objects with no dispatch list act as if they had an empty one
+        return;
+    };
+
+    let (name, use_capture) = {
+        let evt = event.event();
+        (evt.event_type(), evt.phase() == EventPhase::Capturing)
+    };
+
+    let handlers: smallvec::SmallVec<[FunctionObject<'gc>; 4]> = dispatch_list
+        .as_dispatch()
+        .expect("Internal dispatch list is missing during dispatch!")
+        .iter_event_handlers_ref(name, use_capture)
+        .collect();
+
+    if handlers.is_empty() {
         return;
     }
 
-    let dispatch_list = dispatch_list.unwrap();
-
-    let mut evtmut = event.event_mut(activation.gc());
-    let name = evtmut.event_type();
-    let use_capture = evtmut.phase() == EventPhase::Capturing;
-
-    let handlers: Vec<FunctionObject<'gc>> = dispatch_list
-        .as_dispatch_mut(activation.gc())
-        .expect("Internal dispatch list is missing during dispatch!")
-        .iter_event_handlers(name, use_capture)
-        .collect();
-
-    if !handlers.is_empty() {
+    {
+        let mut evtmut = event.event_mut(activation.gc());
         evtmut.set_target(real_target);
         evtmut.set_current_target(current_target);
     }
-
-    drop(evtmut);
 
     if simulate_dispatch {
         return;
@@ -424,7 +504,7 @@ pub fn dispatch_event<'gc>(
 ) -> bool {
     let target = this.get_slot(slots::TARGET).as_object().unwrap_or(this);
 
-    let mut ancestor_list = Vec::new();
+    let mut ancestor_list: smallvec::SmallVec<[Object<'gc>; 16]> = smallvec::SmallVec::new();
     // Edge case - during button construction, we fire bubbling events for objects
     // that are in the hierarchy (and have `DisplayObject.stage` return the actual stage),
     // but do not yet have their *parent* object constructed. As a result, we walk through

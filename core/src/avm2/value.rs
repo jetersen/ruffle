@@ -1937,63 +1937,94 @@ impl<'gc> Value<'gc> {
     }
 }
 
+/// Weak map key for caching bound instance methods without strongly retaining
+/// object receivers across garbage collection cycles.
 #[derive(Clone, Collect, Copy)]
 #[collect(no_drop)]
-pub struct ValueKey<'gc>(pub Value<'gc>);
+pub enum WeakValueKey<'gc> {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(u64),
+    Integer(i32),
+    String(AvmString<'gc>),
+    Object(crate::avm2::object::WeakObject<'gc>),
+}
 
-impl PartialEq for ValueKey<'_> {
+impl<'gc> WeakValueKey<'gc> {
+    pub fn from_value(value: Value<'gc>) -> Self {
+        match value {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Bool(b) => Self::Bool(b),
+            // The behavior here is very odd in FP, see the
+            // `avm2/weird_number_bound_methods` test. This behavior is
+            // close enough for now.
+            Value::Number(n) => Self::Number(n.to_bits()),
+            Value::Integer(i) => Self::Integer(i),
+            Value::String(s) => Self::String(s),
+            Value::Object(o) => Self::Object(o.downgrade()),
+        }
+    }
+
+    pub fn is_live(self, mc: &gc_arena::Mutation<'gc>) -> bool {
+        match self {
+            Self::Object(o) => o.upgrade(mc).is_some(),
+            _ => true,
+        }
+    }
+}
+
+impl PartialEq for WeakValueKey<'_> {
     fn eq(&self, other: &Self) -> bool {
-        match (self.0, other.0) {
-            (Value::Undefined, Value::Undefined) => true,
-            (Value::Null, Value::Null) => true,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            (Value::Number(a), Value::Number(b)) => {
-                // The behavior here is very odd in FP, see the
-                // `avm2/weird_number_bound_methods` test. This behavior is
-                // close enough for now.
-                a.to_bits() == b.to_bits()
-            }
-            (Value::Integer(a), Value::Integer(b)) => a == b,
-            (Value::String(a), Value::String(b)) => {
+        match (*self, *other) {
+            (Self::Undefined, Self::Undefined) => true,
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Number(a), Self::Number(b)) => a == b,
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::String(a), Self::String(b)) => {
                 // This actually uses pointer equality! This means that
                 // "a" + "bc" and "abc" are considered different strings, since
                 // the former isn't interned.
                 AvmString::ptr_eq(&a, &b)
             }
-            (Value::Object(a), Value::Object(b)) => Object::ptr_eq(a, b),
+            // Comparing `GcWeak` raw pointers is sound because gc-arena keeps
+            // the allocation address reserved until all `GcWeak` handles drop.
+            (Self::Object(a), Self::Object(b)) => std::ptr::eq(a.as_ptr(), b.as_ptr()),
             _ => false,
         }
     }
 }
 
-impl Eq for ValueKey<'_> {}
+impl Eq for WeakValueKey<'_> {}
 
-impl Hash for ValueKey<'_> {
+impl Hash for WeakValueKey<'_> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self.0 {
-            Value::Undefined => {
+        match *self {
+            Self::Undefined => {
                 state.write_u8(0);
             }
-            Value::Null => {
+            Self::Null => {
                 state.write_u8(1);
             }
-            Value::Bool(b) => {
+            Self::Bool(b) => {
                 state.write_u8(2);
                 state.write_u8(b as u8);
             }
-            Value::Number(n) => {
+            Self::Number(n) => {
                 state.write_u8(3);
-                state.write_u64(n.to_bits());
+                state.write_u64(n);
             }
-            Value::Integer(i) => {
+            Self::Integer(i) => {
                 state.write_u8(4);
                 state.write_i32(i);
             }
-            Value::String(s) => {
+            Self::String(s) => {
                 state.write_u8(5);
                 state.write_usize(s.as_ptr() as usize);
             }
-            Value::Object(o) => {
+            Self::Object(o) => {
                 state.write_u8(6);
                 state.write_usize(o.as_ptr() as usize);
             }

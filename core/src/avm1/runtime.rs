@@ -548,6 +548,29 @@ impl<'gc> Avm1<'gc> {
         }
     }
 
+    pub(crate) fn clip_exec_list(&self) -> Option<MovieClip<'gc>> {
+        self.clip_exec_list
+    }
+
+    /// Unlinks any `avm1_removed()` clips from `clip_exec_list` without running AVM1 frames.
+    pub(crate) fn prune_removed_clips(&mut self, gc_context: &Mutation<'gc>) {
+        let mut prev: Option<MovieClip<'gc>> = None;
+        let mut next = self.clip_exec_list;
+        while let Some(clip) = next {
+            next = clip.next_avm1_clip();
+            if clip.avm1_removed() {
+                if let Some(prev) = prev {
+                    prev.set_next_avm1_clip(gc_context, next);
+                } else {
+                    self.clip_exec_list = next;
+                }
+                clip.set_next_avm1_clip(gc_context, None);
+            } else {
+                prev = Some(clip);
+            }
+        }
+    }
+
     pub fn get_registered_constructor(
         &self,
         swf_version: u8,

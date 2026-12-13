@@ -24,30 +24,85 @@ use std::fmt::Debug;
 use std::ops::Bound;
 use std::rc::Rc;
 
+/// Returns `true` if any ancestor of `child` has a listener matching `use_capture` (or any phase
+/// when `check_bubble` is `true`) for `event_name`.
+#[inline]
+fn any_ancestor_has_listener(
+    child: DisplayObject<'_>,
+    event_name: &WStr,
+    check_bubble: bool,
+) -> bool {
+    let mut parent = child.parent();
+    while let Some(p) = parent {
+        if let Some(obj) = p.object2() {
+            let obj = obj.into();
+            let hit = if check_bubble {
+                crate::avm2::events::object_has_any_event_listener(obj, event_name)
+            } else {
+                crate::avm2::events::object_has_event_listener(obj, event_name, true)
+            };
+            if hit {
+                return true;
+            }
+        }
+        parent = p.parent();
+    }
+    false
+}
+
+fn dispatch_removed_from_stage_event_inner<'gc>(
+    child: DisplayObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    ancestor_has_capture: bool,
+) {
+    let event_name = WStr::from_units(b"removedFromStage");
+    let self_has_capture = if let Some(object) = child.object2() {
+        let obj = object.into();
+        let ancestor_has_capture = if ancestor_has_capture
+            || crate::avm2::events::object_has_event_listener(obj, event_name, false)
+        {
+            let removed_evt = Avm2EventObject::bare_default_event(context, "removedFromStage");
+            Avm2::dispatch_event(context, removed_evt, obj);
+            any_ancestor_has_listener(child, event_name, false)
+        } else {
+            false
+        };
+        ancestor_has_capture
+            || crate::avm2::events::object_has_event_listener(obj, event_name, true)
+    } else {
+        ancestor_has_capture
+    };
+
+    if let Some(child_container) = child.as_container() {
+        for grandchild in child_container.iter_render_list() {
+            dispatch_removed_from_stage_event_inner(grandchild, context, self_has_capture)
+        }
+    }
+}
+
 /// Dispatch the `removedFromStage` event on a child and all of it's
 /// grandchildren, recursively.
 pub fn dispatch_removed_from_stage_event<'gc>(
     child: DisplayObject<'gc>,
     context: &mut UpdateContext<'gc>,
 ) {
-    if let Some(object) = child.object2() {
-        let removed_evt = Avm2EventObject::bare_default_event(context, "removedFromStage");
-        Avm2::dispatch_event(context, removed_evt, object.into());
-    }
-
-    if let Some(child_container) = child.as_container() {
-        for grandchild in child_container.iter_render_list() {
-            dispatch_removed_from_stage_event(grandchild, context)
-        }
-    }
+    let ancestor_has_capture =
+        any_ancestor_has_listener(child, WStr::from_units(b"removedFromStage"), false);
+    dispatch_removed_from_stage_event_inner(child, context, ancestor_has_capture);
 }
 
 /// Dispatch the `removed` event on a child and log any errors encountered
 /// whilst doing so.
 pub fn dispatch_removed_event<'gc>(child: DisplayObject<'gc>, context: &mut UpdateContext<'gc>) {
     if let Some(object) = child.object2() {
-        let removed_evt = Avm2EventObject::bare_event(context, "removed", true, false);
-        Avm2::dispatch_event(context, removed_evt, object.into());
+        let obj = object.into();
+        let event_name = WStr::from_units(b"removed");
+        if crate::avm2::events::object_has_event_listener(obj, event_name, false)
+            || any_ancestor_has_listener(child, event_name, true)
+        {
+            let removed_evt = Avm2EventObject::bare_event(context, "removed", true, false);
+            Avm2::dispatch_event(context, removed_evt, obj);
+        }
 
         if child.is_on_stage(context) {
             dispatch_removed_from_stage_event(child, context)
@@ -61,8 +116,49 @@ pub fn dispatch_added_to_stage_event_only<'gc>(
     context: &mut UpdateContext<'gc>,
 ) {
     if let Some(object) = child.object2() {
-        let added_evt = Avm2EventObject::bare_default_event(context, "addedToStage");
-        Avm2::dispatch_event(context, added_evt, object.into());
+        let obj = object.into();
+        let event_name = WStr::from_units(b"addedToStage");
+        if crate::avm2::events::object_has_event_listener(obj, event_name, false)
+            || any_ancestor_has_listener(child, event_name, false)
+        {
+            let added_evt = Avm2EventObject::bare_default_event(context, "addedToStage");
+            Avm2::dispatch_event(context, added_evt, obj);
+        }
+    }
+}
+
+fn dispatch_added_to_stage_event_inner<'gc>(
+    child: DisplayObject<'gc>,
+    context: &mut UpdateContext<'gc>,
+    ancestor_has_capture: bool,
+) {
+    let event_name = WStr::from_units(b"addedToStage");
+    let self_has_capture = if let Some(object) = child.object2() {
+        let obj = object.into();
+        let ancestor_has_capture = if ancestor_has_capture
+            || crate::avm2::events::object_has_event_listener(obj, event_name, false)
+        {
+            let added_evt = Avm2EventObject::bare_default_event(context, "addedToStage");
+            Avm2::dispatch_event(context, added_evt, obj);
+            any_ancestor_has_listener(child, event_name, false)
+        } else {
+            false
+        };
+        ancestor_has_capture
+            || crate::avm2::events::object_has_event_listener(obj, event_name, true)
+    } else {
+        ancestor_has_capture
+    };
+
+    if let Some(child_container) = child.as_container() {
+        for grandchild in child_container.iter_render_list() {
+            dispatch_added_to_stage_event_inner(grandchild, context, self_has_capture)
+        }
+    }
+    if let Some(button) = child.as_avm2_button()
+        && let Some(state_child) = button.get_state_child(button.state().into())
+    {
+        dispatch_added_to_stage_event_inner(state_child, context, self_has_capture);
     }
 }
 
@@ -72,26 +168,23 @@ pub fn dispatch_added_to_stage_event<'gc>(
     child: DisplayObject<'gc>,
     context: &mut UpdateContext<'gc>,
 ) {
-    dispatch_added_to_stage_event_only(child, context);
-
-    if let Some(child_container) = child.as_container() {
-        for grandchild in child_container.iter_render_list() {
-            dispatch_added_to_stage_event(grandchild, context)
-        }
-    }
-    if let Some(button) = child.as_avm2_button()
-        && let Some(child) = button.get_state_child(button.state().into())
-    {
-        dispatch_added_to_stage_event(child, context);
-    }
+    let ancestor_has_capture =
+        any_ancestor_has_listener(child, WStr::from_units(b"addedToStage"), false);
+    dispatch_added_to_stage_event_inner(child, context, ancestor_has_capture);
 }
 
 /// Dispatch an `added` event to one object, and log any errors encountered
 /// whilst doing so.
 pub fn dispatch_added_event_only<'gc>(child: DisplayObject<'gc>, context: &mut UpdateContext<'gc>) {
     if let Some(object) = child.object2() {
-        let added_evt = Avm2EventObject::bare_event(context, "added", true, false);
-        Avm2::dispatch_event(context, added_evt, object.into());
+        let obj = object.into();
+        let event_name = WStr::from_units(b"added");
+        if crate::avm2::events::object_has_event_listener(obj, event_name, false)
+            || any_ancestor_has_listener(child, event_name, true)
+        {
+            let added_evt = Avm2EventObject::bare_event(context, "added", true, false);
+            Avm2::dispatch_event(context, added_evt, obj);
+        }
     }
 }
 
@@ -831,6 +924,10 @@ impl<'gc> ChildContainer<'gc> {
     /// Checks if there's a child at a given depth.
     fn has_depth(&self, depth: Depth) -> bool {
         self.depth_list.contains_key(&depth)
+    }
+
+    pub(crate) fn iter_depth_list(&self) -> impl Iterator<Item = DisplayObject<'gc>> + '_ {
+        self.depth_list.values().copied()
     }
 
     /// Get a child by it's instance/timeline name.

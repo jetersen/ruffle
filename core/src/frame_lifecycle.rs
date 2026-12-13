@@ -78,27 +78,47 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
     }
 
     *context.frame_phase = FramePhase::Enter;
+    #[cfg(feature = "profile")]
+    let t_enter = web_time::Instant::now();
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.enter_frame(context);
     });
     stage.enter_frame(context);
+    #[cfg(feature = "profile")]
+    crate::player::tick_profile_add(|p| p.avm2_enter_ns += t_enter.elapsed().as_nanos() as u64);
 
     *context.frame_phase = FramePhase::Construct;
+    #[cfg(feature = "profile")]
+    let t_construct = web_time::Instant::now();
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.construct_frame(context);
     });
     stage.construct_frame(context);
     broadcast_frame_constructed(context);
+    #[cfg(feature = "profile")]
+    crate::player::tick_profile_add(|p| {
+        p.avm2_construct_ns += t_construct.elapsed().as_nanos() as u64;
+    });
 
     *context.frame_phase = FramePhase::FrameScripts;
+    #[cfg(feature = "profile")]
+    let t_scripts = web_time::Instant::now();
     OrphanManager::each_orphan_obj(context, |orphan, context| {
         orphan.run_frame_scripts(context);
     });
     stage.run_frame_scripts(context);
     run_frame_script_cleanup(context);
+    #[cfg(feature = "profile")]
+    crate::player::tick_profile_add(|p| {
+        p.avm2_scripts_ns += t_scripts.elapsed().as_nanos() as u64;
+    });
 
     *context.frame_phase = FramePhase::Exit;
+    #[cfg(feature = "profile")]
+    let t_exit = web_time::Instant::now();
     broadcast_frame_exited(context);
+    #[cfg(feature = "profile")]
+    crate::player::tick_profile_add(|p| p.avm2_exit_ns += t_exit.elapsed().as_nanos() as u64);
 
     // The correct time to run context3DCreated events seems to be here
     stage.check_requested_context3ds(context);
@@ -136,6 +156,8 @@ pub fn run_inner_goto_frame<'gc>(
 
     let stage = context.stage;
     let old_phase = *context.frame_phase;
+    #[cfg(feature = "profile")]
+    let t_goto = web_time::Instant::now();
 
     // When performing goto, frame scripts behave the same as when entering a new frame
     // so no separate cleanup is performed on ones registered during frame script phase.
@@ -175,29 +197,44 @@ pub fn run_inner_goto_frame<'gc>(
     context.orphan_manager.cleanup_dead_orphans(context.gc());
 
     *context.frame_phase = old_phase;
+    #[cfg(feature = "profile")]
+    crate::player::tick_profile_add(|p| {
+        p.goto_inner_count += 1;
+        p.goto_inner_ns += t_goto.elapsed().as_nanos() as u64;
+    });
 }
 
 /// Broadcast a `enterFrame` event to all `DisplayObject`s.
 pub fn broadcast_frame_entered(context: &mut UpdateContext) {
-    let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
-    let dobject_constr = context.avm2.classes().display_object;
-    Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
+    if context.avm2.has_broadcast_listeners(b"enterFrame") {
+        let enter_frame_evt = EventObject::bare_default_event(context, "enterFrame");
+        let dobject_constr = context.avm2.classes().display_object;
+        Avm2::broadcast_event(context, enter_frame_evt, dobject_constr);
+    }
 }
 
 /// Broadcast a `frameConstructed` event to all `DisplayObject`s.
 pub fn broadcast_frame_constructed(context: &mut UpdateContext) {
-    let frame_constructed_evt = EventObject::bare_default_event(context, "frameConstructed");
-    let dobject_constr = context.avm2.classes().display_object;
-    Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
+    if context.avm2.has_broadcast_listeners(b"frameConstructed") {
+        let frame_constructed_evt = EventObject::bare_default_event(context, "frameConstructed");
+        let dobject_constr = context.avm2.classes().display_object;
+        Avm2::broadcast_event(context, frame_constructed_evt, dobject_constr);
+    }
 }
 
 /// Broadcast a `exitFrame` event to all `DisplayObject`s.
 pub fn broadcast_frame_exited(context: &mut UpdateContext) {
-    let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
-    let dobject_constr = context.avm2.classes().display_object;
-    Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
+    if context.avm2.has_broadcast_listeners(b"exitFrame") {
+        let exit_frame_evt = EventObject::bare_default_event(context, "exitFrame");
+        let dobject_constr = context.avm2.classes().display_object;
+        Avm2::broadcast_event(context, exit_frame_evt, dobject_constr);
+    }
 
+    #[cfg(feature = "profile")]
+    let t_loaders = web_time::Instant::now();
     LoadManager::run_exit_frame(context);
+    #[cfg(feature = "profile")]
+    crate::player::tick_profile_add(|p| p.exit_loaders_ns += t_loaders.elapsed().as_nanos() as u64);
 }
 
 /// Empty the `context.frame_script_cleanup_queue` by running frame scripts for

@@ -564,6 +564,10 @@ impl<'gc> ActionQueue<'gc> {
             .iter_mut()
             .find_map(|(_, v)| v.pop_front())
     }
+
+    pub(crate) fn len(&self) -> usize {
+        self.action_queue.values().map(|v| v.len()).sum()
+    }
 }
 
 impl Default for ActionQueue<'_> {

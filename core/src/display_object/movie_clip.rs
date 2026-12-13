@@ -413,6 +413,25 @@ impl<'gc> MovieClip<'gc> {
         self.0.next_avm1_clip.get()
     }
 
+    pub(crate) fn debug_frame_scripts(self) -> Vec<Avm2Object<'gc>> {
+        self.0
+            .cell
+            .borrow()
+            .frame_scripts
+            .iter()
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    pub(crate) fn debug_drop_target(self) -> Option<DisplayObject<'gc>> {
+        self.0.drop_target.get()
+    }
+
+    pub(crate) fn debug_hit_area(self) -> Option<DisplayObject<'gc>> {
+        self.0.hit_area.get()
+    }
+
     pub fn set_next_avm1_clip(&self, mc: &Mutation<'gc>, node: Option<MovieClip<'gc>>) {
         unlock!(Gc::write(mc, self.0), MovieClipData, next_avm1_clip).set(node);
     }
@@ -1715,6 +1734,8 @@ impl<'gc> MovieClip<'gc> {
         };
 
         let from_frame = self.current_frame();
+        #[cfg(feature = "profile")]
+        let t_goto_total = web_time::Instant::now();
 
         // Explicit gotos in the middle of an AS3 loop cancel the loop's queued
         // tags. The rest of the goto machinery can handle the side effects of
@@ -1931,6 +1952,10 @@ impl<'gc> MovieClip<'gc> {
         }
 
         self.assert_expected_tag_end(hit_target_frame);
+        #[cfg(feature = "profile")]
+        crate::player::tick_profile_add(|p| {
+            p.goto_total_ns += t_goto_total.elapsed().as_nanos() as u64;
+        });
     }
 
     fn survives_rewind(
@@ -2182,6 +2207,7 @@ impl<'gc> MovieClip<'gc> {
                 frame_scripts.resize(index + 1, None);
             }
             frame_scripts[index] = Some(callable);
+            self.0.set_flag(MovieClipFlags::HAS_ANY_FRAME_SCRIPTS, true);
             if frame_id == current_frame {
                 if *context.frame_phase == FramePhase::FrameScripts {
                     context.frame_script_cleanup_queue.push_back(self);
@@ -2497,8 +2523,8 @@ impl<'gc> MovieClip<'gc> {
                     let domain = context
                         .library
                         .library_for_movie(movie)
-                        .unwrap()
-                        .avm2_domain();
+                        .map(|lib| lib.avm2_domain())
+                        .unwrap_or_else(|| context.avm2.stage_domain());
 
                     let mut activation = Avm2Activation::from_domain(context, domain);
 
@@ -2538,6 +2564,10 @@ impl<'gc> MovieClip<'gc> {
     }
 
     fn check_has_pending_script(self) {
+        if !self.0.contains_flag(MovieClipFlags::HAS_ANY_FRAME_SCRIPTS) {
+            self.set_has_pending_script(false);
+            return;
+        }
         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
         self.set_has_pending_script(has_pending_script);
     }
@@ -2639,6 +2669,11 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                     .0
                     .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME);
                 for child in self.iter_render_list() {
+                    // Leaf `Graphic` objects that already have their AVM2 wrapper constructed
+                    // have no children and perform no work in `construct_frame`.
+                    if matches!(child, DisplayObject::Graphic(g) if g.object2().is_some()) {
+                        continue;
+                    }
                     // Under some conditions, we won't run `construct_frame` on
                     // a not-yet-constructed child
                     if child.object2().is_none() {
@@ -2676,7 +2711,15 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         self.run_local_frame_scripts(context);
 
         for child in self.iter_render_list() {
-            child.run_frame_scripts(context);
+            // Only container / button display objects can own or contain frame scripts.
+            if matches!(
+                child,
+                DisplayObject::MovieClip(_)
+                    | DisplayObject::LoaderDisplay(_)
+                    | DisplayObject::Avm2Button(_)
+            ) {
+                child.run_frame_scripts(context);
+            }
         }
     }
 
@@ -3568,9 +3611,17 @@ impl<'gc, 'a> MovieClipShared<'gc> {
         reader: &mut SwfStream<'a>,
         version: u8,
     ) -> Result<(), Error> {
-        let swf_shape = reader.read_define_shape(version)?;
+        let tag_slice = reader.get_ref();
+        let movie = self.movie();
+        let swf_shape = if let Some(cached) = movie.cached_shape(tag_slice, version) {
+            cached
+        } else {
+            let parsed = std::sync::Arc::new(reader.read_define_shape(version)?);
+            movie.cache_shape(tag_slice, version, &parsed);
+            parsed
+        };
         let id = swf_shape.id;
-        let graphic = Graphic::from_swf_tag(context, swf_shape, self.movie());
+        let graphic = Graphic::from_swf_tag(context, swf_shape, movie);
         self.library_mut(context)
             .register_character(id, Character::Graphic(graphic));
         Ok(())
@@ -5024,7 +5075,7 @@ pub enum QueuedTagAction {
 bitflags! {
     /// Boolean state flags used by `MovieClip`.
     #[derive(Clone, Copy)]
-    struct MovieClipFlags: u8 {
+    struct MovieClipFlags: u16 {
         /// Whether this `MovieClip` has run its initial frame.
         const INITIALIZED             = 1 << 0;
 
@@ -5055,6 +5106,9 @@ bitflags! {
 
         /// Whether the AVM2 constructor of this `MovieClip` threw an error.
         const AVM2_CONSTRUCTOR_FAILED = 1 << 7;
+
+        /// Whether at least one AVM2 frame script has ever been registered on this clip.
+        const HAS_ANY_FRAME_SCRIPTS = 1 << 8;
     }
 }
 

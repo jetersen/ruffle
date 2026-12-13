@@ -1,10 +1,12 @@
 use crate::sandbox::SandboxType;
 
 use gc_arena::{Collect, Gc, GcWeak, Mutation};
+use std::collections::HashMap;
 use std::fmt::{Debug, Formatter};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use swf::{Fixed8, HeaderExt, Rectangle, Twips};
 use url::Url;
 
@@ -66,10 +68,58 @@ impl<'gc> SwfMovieWeak<'gc> {
     }
 }
 
-// Bundles the a data buffer with its SWF version, so `SwfSlice::read_from` can construct
-// a reader (which needs to specify the SWF version) without having access to the full
-// `SwfMovieData`.
-type SwfBufAndVersion = (Vec<u8>, u8);
+static NEXT_MOVIE_UID: AtomicU64 = AtomicU64::new(1);
+
+// Bundles the data buffer with its SWF version and shared parsed-tag caches, so
+// `SwfSlice::read_from` can construct a reader without having access to the full
+// `SwfMovieData`, and cloned `SwfMovieData` instances (e.g. via `preparsed_swf`)
+// share parsed ABC files and `DefineShape` tags across loads and threads.
+#[derive(Collect)]
+#[collect(require_static)]
+struct SwfDataInner {
+    bytes: Vec<u8>,
+    version: u8,
+    /// Non-zero unique ID for real SWF movies created via `SwfMovieData::from_data`;
+    /// 0 for empty/fake/error/image stubs.
+    uid: u64,
+    abc_cache: RwLock<HashMap<(usize, usize), Arc<swf::avm2::types::AbcFile>>>,
+    shape_cache: RwLock<HashMap<(usize, u8), Arc<swf::Shape>>>,
+}
+
+impl SwfDataInner {
+    fn new(bytes: Vec<u8>, version: u8, uid: u64) -> Self {
+        Self {
+            bytes,
+            version,
+            uid,
+            abc_cache: RwLock::new(HashMap::new()),
+            shape_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    #[inline]
+    fn subslice_offset(&self, slice: &[u8]) -> Option<usize> {
+        let base = self.bytes.as_ptr() as usize;
+        let end = base + self.bytes.len();
+        let ptr = slice.as_ptr() as usize;
+        let slice_end = ptr.checked_add(slice.len())?;
+        if ptr >= base && slice_end <= end {
+            Some(ptr - base)
+        } else {
+            None
+        }
+    }
+}
+
+impl Debug for SwfDataInner {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwfDataInner")
+            .field("len", &self.bytes.len())
+            .field("version", &self.version)
+            .field("uid", &self.uid)
+            .finish()
+    }
+}
 
 /// An open, fully parsed SWF movie ready to play back, either in a Player or a
 /// MovieClip.
@@ -79,8 +129,8 @@ pub struct SwfMovieData {
     /// The SWF header parsed from the data stream.
     header: HeaderExt,
 
-    /// Uncompressed SWF data (and version).
-    data: Arc<SwfBufAndVersion>,
+    /// Uncompressed SWF data (and version, plus shared parsed-tag caches).
+    data: Arc<SwfDataInner>,
 
     /// The URL the SWF was downloaded from.
     url: String,
@@ -129,7 +179,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: Arc::new(SwfDataInner::new(Vec::new(), header.version(), 0)),
             header,
             url,
             loader_url,
@@ -158,7 +208,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: Arc::new(SwfDataInner::new(Vec::new(), header.version(), 0)),
             header,
             compressed_len,
             url,
@@ -186,7 +236,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         Self {
-            data: Arc::new((compressed_data, header.version())),
+            data: Arc::new(SwfDataInner::new(compressed_data, header.version(), 0)),
             header,
             url,
             loader_url,
@@ -211,7 +261,7 @@ impl SwfMovieData {
         // TODO What sandbox type should we use here?
         let sandbox_type = SandboxType::infer(movie_url.as_str(), &header);
         Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: Arc::new(SwfDataInner::new(Vec::new(), header.version(), 0)),
             header,
             url: movie_url,
             loader_url: None,
@@ -247,8 +297,13 @@ impl SwfMovieData {
             .map(|i| i.loader_sandbox_type)
             .unwrap_or_else(|| SandboxType::infer(url.as_str(), &swf_buf.header));
 
+        let uid = NEXT_MOVIE_UID.fetch_add(1, Ordering::Relaxed);
         let mut movie = Self {
-            data: Arc::new((swf_buf.data, swf_buf.header.version())),
+            data: Arc::new(SwfDataInner::new(
+                swf_buf.data,
+                swf_buf.header.version(),
+                uid,
+            )),
             header: swf_buf.header,
             url,
             loader_url,
@@ -278,7 +333,7 @@ impl SwfMovieData {
         let header = HeaderExt::default_with_uncompressed_len(length as i32, stage_size);
         let sandbox_type = SandboxType::infer(url.as_str(), &header);
         let mut movie = Self {
-            data: Arc::new((Vec::new(), header.version())),
+            data: Arc::new(SwfDataInner::new(Vec::new(), header.version(), 0)),
             header,
             url,
             loader_url: None,
@@ -320,7 +375,61 @@ impl SwfMovieData {
     }
 
     pub fn data(&self) -> &[u8] {
-        &self.data.0
+        &self.data.bytes
+    }
+
+    /// Unique non-zero identifier for this underlying SWF buffer, shared across clones of the
+    /// same `SwfMovieData`. Returns `0` for empty/fake/error/image stub movies.
+    pub fn uid(&self) -> u64 {
+        self.data.uid
+    }
+
+    /// Look up a previously parsed `AbcFile` for a subslice of `self.data()`.
+    pub fn cached_abc(&self, slice: &[u8]) -> Option<Arc<swf::avm2::types::AbcFile>> {
+        if self.data.uid == 0 {
+            return None;
+        }
+        let offset = self.data.subslice_offset(slice)?;
+        let cache = self.data.abc_cache.read().ok()?;
+        cache.get(&(offset, slice.len())).cloned()
+    }
+
+    /// Cache a parsed `AbcFile` for a subslice of `self.data()`.
+    pub fn cache_abc(&self, slice: &[u8], abc: &Arc<swf::avm2::types::AbcFile>) {
+        if self.data.uid == 0 {
+            return;
+        }
+        if let Some(offset) = self.data.subslice_offset(slice)
+            && let Ok(mut cache) = self.data.abc_cache.write()
+        {
+            cache
+                .entry((offset, slice.len()))
+                .or_insert_with(|| Arc::clone(abc));
+        }
+    }
+
+    /// Look up a previously parsed `DefineShape*` tag for a subslice of `self.data()`.
+    pub fn cached_shape(&self, tag_slice: &[u8], version: u8) -> Option<Arc<swf::Shape>> {
+        if self.data.uid == 0 {
+            return None;
+        }
+        let offset = self.data.subslice_offset(tag_slice)?;
+        let cache = self.data.shape_cache.read().ok()?;
+        cache.get(&(offset, version)).cloned()
+    }
+
+    /// Cache a parsed `DefineShape*` tag for a subslice of `self.data()`.
+    pub fn cache_shape(&self, tag_slice: &[u8], version: u8, shape: &Arc<swf::Shape>) {
+        if self.data.uid == 0 {
+            return;
+        }
+        if let Some(offset) = self.data.subslice_offset(tag_slice)
+            && let Ok(mut cache) = self.data.shape_cache.write()
+        {
+            cache
+                .entry((offset, version))
+                .or_insert_with(|| Arc::clone(shape));
+        }
     }
 
     /// Returns the suggested string encoding for the given SWF version.
@@ -418,7 +527,7 @@ impl Debug for SwfMovieData {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SwfMovieData")
             .field("header", &self.header)
-            .field("data", &self.data.0.len())
+            .field("data", &self.data.bytes.len())
             .field("url", &self.url)
             .field("loader_url", &self.loader_url)
             .field("parameters", &self.parameters)
@@ -434,7 +543,7 @@ impl Debug for SwfMovieData {
 #[derive(Debug, Clone, Collect)]
 #[collect(no_drop)]
 pub struct SwfSlice {
-    entire_data: Arc<SwfBufAndVersion>,
+    entire_data: Arc<SwfDataInner>,
     pub start: usize,
     pub end: usize,
 }
@@ -484,7 +593,7 @@ impl SwfSlice {
     /// This function panics if the given slice is not a subslice of the current
     /// slice.
     pub fn to_subslice(&self, slice: &[u8]) -> Self {
-        let self_pval = self.entire_data.0.as_ptr() as usize;
+        let self_pval = self.entire_data.bytes.as_ptr() as usize;
         let slice_pval = slice.as_ptr() as usize;
 
         if (self_pval + self.start) <= slice_pval && slice_pval < (self_pval + self.end) {
@@ -503,8 +612,8 @@ impl SwfSlice {
     /// This function allows subslices outside the current slice to be formed,
     /// as long as they are valid subslices of the movie itself.
     pub fn to_unbounded_subslice(&self, slice: &[u8]) -> Self {
-        let self_pval = self.entire_data.0.as_ptr() as usize;
-        let self_len = self.entire_data.0.len();
+        let self_pval = self.entire_data.bytes.as_ptr() as usize;
+        let self_len = self.entire_data.bytes.len();
         let slice_pval = slice.as_ptr() as usize;
 
         if self_pval <= slice_pval && slice_pval < (self_pval + self_len) {
@@ -532,12 +641,12 @@ impl SwfSlice {
 
     /// Convert the SwfSlice into a standard data slice.
     pub fn data(&self) -> &[u8] {
-        &self.entire_data.0[self.start..self.end]
+        &self.entire_data.bytes[self.start..self.end]
     }
 
     /// Access the entire data of the movie backing this SwfSlice.
     pub fn entire_data(&self) -> &[u8] {
-        &self.entire_data.0
+        &self.entire_data.bytes
     }
 
     /// Checks if this slice is empty
@@ -549,7 +658,7 @@ impl SwfSlice {
     ///
     /// The `from` parameter is the offset to start reading the slice from.
     pub fn read_from(&self, from: u64) -> swf::read::Reader<'_> {
-        let swf_version = self.entire_data.1;
+        let swf_version = self.entire_data.version;
         swf::read::Reader::new(&self.data()[from as usize..], swf_version)
     }
 
@@ -564,4 +673,64 @@ impl SwfSlice {
 #[derive(Clone, Copy)]
 pub struct LoadBytesInfo {
     pub loader_sandbox_type: SandboxType,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn minimal_swf_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        let header = swf::Header {
+            compression: swf::Compression::None,
+            version: 10,
+            stage_size: Rectangle::ZERO,
+            frame_rate: Fixed8::from_f32(24.0),
+            num_frames: 1,
+        };
+        swf::write_swf(&header, &[swf::Tag::ShowFrame], &mut out).expect("write minimal SWF");
+        out
+    }
+
+    #[test]
+    fn cloned_swf_movie_data_shares_uid_and_parsed_caches() {
+        let bytes = minimal_swf_bytes();
+        let m1 = SwfMovieData::from_data(&bytes, "https://example.com/a.swf".into(), None, None)
+            .expect("parse SWF");
+        let m2 = m1.clone();
+        let m3 = SwfMovieData::from_data(&bytes, "https://example.com/b.swf".into(), None, None)
+            .expect("parse second SWF");
+
+        assert_ne!(m1.uid(), 0);
+        assert_eq!(m1.uid(), m2.uid());
+        assert_ne!(m1.uid(), m3.uid());
+        assert_eq!(SwfMovieData::empty(10, None).uid(), 0);
+
+        let subslice = m1.data();
+        assert!(m1.cached_shape(subslice, 4).is_none());
+        let shape = Arc::new(swf::Shape {
+            version: 4,
+            id: 7,
+            shape_bounds: Rectangle::ZERO,
+            edge_bounds: Rectangle::ZERO,
+            flags: swf::ShapeFlag::empty(),
+            styles: swf::ShapeStyles {
+                fill_styles: Vec::new(),
+                line_styles: Vec::new(),
+            },
+            shape: Vec::new(),
+        });
+        m1.cache_shape(subslice, 4, &shape);
+
+        // Clone shares the same underlying cache.
+        let hit = m2
+            .cached_shape(m2.data(), 4)
+            .expect("cloned SwfMovieData should hit shape cache");
+        assert!(Arc::ptr_eq(&shape, &hit));
+        // Different shape version misses cleanly.
+        assert!(m2.cached_shape(m2.data(), 3).is_none());
+        // External slice not backed by `m1.data()` misses cleanly without panicking.
+        let external = [0u8; 4];
+        assert!(m2.cached_shape(&external, 4).is_none());
+    }
 }

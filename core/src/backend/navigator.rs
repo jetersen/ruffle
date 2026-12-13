@@ -3,6 +3,7 @@
 use crate::loader::Error;
 use crate::socket::{ConnectionState, SocketAction, SocketHandle};
 use crate::string::WStr;
+use crate::tag_utils::SwfMovieData;
 use async_channel::{Receiver, Sender};
 use encoding_rs::Encoding;
 use enumset::EnumSetType;
@@ -17,6 +18,7 @@ use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 use swf::avm1::types::SendVarsMethod;
 use url::{ParseError, Url};
@@ -216,6 +218,19 @@ pub trait SuccessResponse {
     ///
     /// This method consumes the response.
     fn body(self: Box<Self>) -> OwnedFuture<Vec<u8>, Error>;
+
+    /// Optional zero-copy fast path returning shared response bytes (`Arc<[u8]>`).
+    /// When implemented, loaders read directly from the shared buffer without cloning into a `Vec<u8>`.
+    fn body_shared(&self) -> Option<Arc<[u8]>> {
+        None
+    }
+
+    /// Optional zero-copy fast path returning an already-decompressed and header-parsed `SwfMovieData`
+    /// (for example from an immutable CDN SWF cache). When implemented, SWF loaders skip
+    /// copying bytes and skip re-parsing/decompressing the SWF header.
+    fn preparsed_swf(&self) -> Option<SwfMovieData> {
+        None
+    }
 
     /// The text encoding listed in the HTTP response header if existing.
     fn text_encoding(&self) -> Option<&'static Encoding>;

@@ -40,11 +40,11 @@ pub mod bytearray;
 mod call_stack;
 mod class;
 mod domain;
-mod dynamic_map;
+pub(crate) mod dynamic_map;
 mod e4x;
 pub mod error;
 pub mod error_messages;
-mod events;
+pub(crate) mod events;
 mod filters;
 mod flv;
 mod function;
@@ -62,7 +62,7 @@ pub mod property;
 mod property_map;
 mod qname;
 mod regexp;
-mod scope;
+pub(crate) mod scope;
 pub mod script;
 #[cfg(feature = "known_stubs")]
 pub mod specification;
@@ -253,6 +253,118 @@ impl<'gc> Avm2<'gc> {
         self.playerglobals_domain
     }
 
+    pub(crate) fn debug_scope_stack(&self) -> &[Scope<'gc>] {
+        &self.scope_stack
+    }
+
+    pub(crate) fn debug_call_stack_is_empty(&self) -> bool {
+        self.call_stack.borrow().is_empty()
+    }
+
+    pub(crate) fn debug_current_worker(&self) -> Option<WorkerObject<'gc>> {
+        self.current_worker
+    }
+
+    pub(crate) fn debug_alias_to_class_map(&self) -> &FnvHashMap<AvmString<'gc>, ClassObject<'gc>> {
+        &self.alias_to_class_map
+    }
+
+    pub(crate) fn debug_clear_misc(&mut self) {
+        self.broadcast_list.clear();
+        self.scope_stack.clear();
+        self.alias_to_class_map.clear();
+        self.class_to_alias_map.clear();
+        self.current_worker = None;
+        self.pending_worker_updates.clear();
+    }
+
+    pub(crate) fn debug_clear_toplevel_global(&mut self) {
+        self.toplevel_global_object = None;
+    }
+
+    pub(crate) fn debug_clear_stage_domain(&mut self, mc: &Mutation<'gc>) {
+        self.stage_domain.debug_clear_in_place(mc);
+        self.stage_domain = Domain::uninitialized_domain(mc, None);
+    }
+
+    pub(crate) fn debug_clear_playerglobals_domain(&mut self, mc: &Mutation<'gc>) {
+        self.playerglobals_domain.debug_clear_in_place(mc);
+        self.playerglobals_domain = Domain::uninitialized_domain(mc, None);
+    }
+
+    pub(crate) fn debug_generic_vector_app_summary(&self) -> String {
+        let mut co_names = self
+            .system_classes
+            .as_ref()
+            .map(|sc| sc.generic_vector.debug_application_names())
+            .unwrap_or_default();
+        co_names.sort();
+        let mut cls_names = self
+            .system_class_defs
+            .as_ref()
+            .map(|sc| sc.generic_vector.debug_application_names())
+            .unwrap_or_default();
+        cls_names.sort();
+        format!(
+            "generic_vector co_apps={} [{}] | class_apps={} [{}]",
+            co_names.len(),
+            co_names
+                .iter()
+                .take(25)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+            cls_names.len(),
+            cls_names
+                .iter()
+                .take(25)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+
+    pub(crate) fn debug_clear_generic_vector_applications(&mut self, mc: &Mutation<'gc>) {
+        if let Some(sc) = &self.system_classes {
+            sc.generic_vector.debug_clear_applications(mc);
+        }
+        if let Some(sc) = &self.system_class_defs {
+            sc.generic_vector.debug_clear_applications(mc);
+        }
+    }
+
+    pub(crate) fn debug_all_generic_vector_app_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(sc) = &self.system_classes {
+            names.extend(sc.generic_vector.debug_application_names());
+        }
+        if let Some(sc) = &self.system_class_defs {
+            names.extend(sc.generic_vector.debug_application_names());
+        }
+        names.into_iter().collect()
+    }
+
+    pub(crate) fn debug_remove_generic_vector_app_by_name(
+        &mut self,
+        mc: &Mutation<'gc>,
+        name: &str,
+    ) {
+        if let Some(sc) = &self.system_classes {
+            sc.generic_vector.debug_remove_application_by_name(mc, name);
+        }
+        if let Some(sc) = &self.system_class_defs {
+            sc.generic_vector.debug_remove_application_by_name(mc, name);
+        }
+    }
+
+    pub(crate) fn debug_clear_system_classes_only(&mut self) {
+        self.system_classes = None;
+    }
+
+    pub(crate) fn debug_clear_system_class_defs_only(&mut self) {
+        self.system_class_defs = None;
+    }
+
     /// Return the current set of system classes.
     ///
     /// This function panics if the interpreter has not yet been initialized.
@@ -417,6 +529,45 @@ impl<'gc> Avm2<'gc> {
         }
     }
 
+    fn has_broadcast_listener(object: Object<'gc>, event_name: AvmString<'gc>) -> bool {
+        object
+            .get_slot(crate::avm2::globals::slots::flash_events_event_dispatcher::DISPATCH_LIST)
+            .as_object()
+            .and_then(|o| o.as_dispatch_object())
+            .is_some_and(|d| d.dispatch().has_event_listener(event_name))
+    }
+
+    /// Prunes dead weak references and objects with no remaining listeners from all
+    /// broadcast event lists.
+    pub fn prune_broadcast_listeners(&mut self, mc: &Mutation<'gc>) {
+        for (&event_name, bucket) in &mut self.broadcast_list {
+            bucket.retain(|x| {
+                x.upgrade(mc)
+                    .is_some_and(|obj| Self::has_broadcast_listener(obj, event_name))
+            });
+        }
+    }
+
+    /// Returns `true` if `broadcast_list` currently has any registered listeners for `event_name`.
+    #[inline]
+    pub fn has_broadcast_listeners(&self, event_name: &[u8]) -> bool {
+        self.broadcast_list
+            .get(WStr::from_units(event_name))
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    pub fn broadcast_listener_count(&self) -> usize {
+        self.broadcast_list.values().map(Vec::len).sum()
+    }
+
+    pub(crate) fn iter_broadcast_lists(
+        &self,
+    ) -> impl Iterator<Item = (AvmString<'gc>, &[WeakObject<'gc>])> {
+        self.broadcast_list
+            .iter()
+            .map(|(&event, bucket)| (event, bucket.as_slice()))
+    }
+
     /// Dispatch an event on all objects in the current execution list.
     ///
     /// `on_type` specifies a class or interface constructor whose instances,
@@ -457,19 +608,24 @@ impl<'gc> Avm2<'gc> {
 
             if let Some(object) = object.and_then(|obj| obj.upgrade(context.gc()))
                 && object.is_of_type(on_type.inner_class_definition())
+                && Self::has_broadcast_listener(object, event_name)
             {
                 let mut activation = Activation::from_nothing(context);
 
                 events::broadcast_event(&mut activation, object, event);
             }
         }
-        // Once we're done iterating, remove dead weak references from the list.
+        // Once we're done iterating, remove dead weak references and objects that no longer
+        // have any listeners for this broadcast event.
         context
             .avm2
             .broadcast_list
             .entry(event_name)
             .or_default()
-            .retain(|x| x.upgrade(context.gc_context).is_some());
+            .retain(|x| {
+                x.upgrade(context.gc_context)
+                    .is_some_and(|obj| Self::has_broadcast_listener(obj, event_name))
+            });
     }
 
     pub fn lookup_class_for_character(
@@ -528,20 +684,26 @@ impl<'gc> Avm2<'gc> {
         domain: Domain<'gc>,
         movie: SwfMovie<'gc>,
     ) -> Result<Option<Script<'gc>>, Error<'gc>> {
-        let mut reader = Reader::new(data);
-        let abc = match reader.read() {
-            Ok(abc) => abc,
-            Err(AbcParseError::MethodInfoOutOfBounds {
-                method_count,
-                method_index,
-            }) => {
-                let mut activation = Activation::from_nothing(context);
-                return Err(make_error_1027(&mut activation, method_index, method_count));
-            }
-            Err(_) => {
-                let mut activation = Activation::from_nothing(context);
-                return Err(make_error_1107(&mut activation));
-            }
+        let abc = if let Some(cached) = movie.cached_abc(data) {
+            cached
+        } else {
+            let mut reader = Reader::new(data);
+            let parsed = match reader.read() {
+                Ok(abc) => std::sync::Arc::new(abc),
+                Err(AbcParseError::MethodInfoOutOfBounds {
+                    method_count,
+                    method_index,
+                }) => {
+                    let mut activation = Activation::from_nothing(context);
+                    return Err(make_error_1027(&mut activation, method_index, method_count));
+                }
+                Err(_) => {
+                    let mut activation = Activation::from_nothing(context);
+                    return Err(make_error_1107(&mut activation));
+                }
+            };
+            movie.cache_abc(data, &parsed);
+            parsed
         };
 
         let mut activation = Activation::from_domain(context, domain);
@@ -583,7 +745,13 @@ impl<'gc> Avm2<'gc> {
         // domain using `activation.domain()`
         activation.set_outer(ScopeChain::new(domain));
 
-        let tunit = TranslationUnit::from_abc(abc, domain, None, movie, activation.gc());
+        let tunit = TranslationUnit::from_abc(
+            std::sync::Arc::new(abc),
+            domain,
+            None,
+            movie,
+            activation.gc(),
+        );
 
         globals::init_early_classes(&mut activation, tunit).expect("Early classes should load");
 

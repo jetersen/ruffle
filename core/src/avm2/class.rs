@@ -350,6 +350,58 @@ impl<'gc> Class<'gc> {
         Ref::map(self.0.cell.borrow(), |c| &*c.class_objects)
     }
 
+    pub(crate) fn debug_application_names(self) -> Vec<String> {
+        self.0
+            .cell
+            .borrow()
+            .applications
+            .keys()
+            .map(|k| {
+                k.map(|c| {
+                    c.name()
+                        .to_qualified_name_no_mc()
+                        .to_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| "*".to_string())
+            })
+            .collect()
+    }
+
+    pub(crate) fn debug_clear_applications(self, mc: &Mutation<'gc>) {
+        unlock!(Gc::write(mc, self.0), ClassData, cell)
+            .borrow_mut()
+            .applications
+            .clear();
+    }
+
+    pub(crate) fn debug_applications_entries(self) -> Vec<(Option<Class<'gc>>, Class<'gc>)> {
+        self.0
+            .cell
+            .borrow()
+            .applications
+            .iter()
+            .map(|(k, v)| (*k, *v))
+            .collect()
+    }
+
+    pub(crate) fn debug_remove_application_by_name(self, mc: &Mutation<'gc>, name: &str) -> bool {
+        let mut cell = unlock!(Gc::write(mc, self.0), ClassData, cell).borrow_mut();
+        let before = cell.applications.len();
+        cell.applications.retain(|k, _| {
+            let n = k
+                .map(|c| {
+                    c.name()
+                        .to_qualified_name_no_mc()
+                        .to_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| "*".to_string());
+            n != name
+        });
+        cell.applications.len() < before
+    }
+
     pub fn class_object(self) -> Option<ClassObject<'gc>> {
         if let [obj] = *self.class_objects() {
             Some(obj)

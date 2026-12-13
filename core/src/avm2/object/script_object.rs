@@ -274,6 +274,10 @@ impl<'gc> ScriptObjectWrapper<'gc> {
             .expect("Slot index out of bounds")
     }
 
+    pub(crate) fn slot_count(self) -> usize {
+        self.0.slots.len()
+    }
+
     /// Set a slot by its index.
     pub fn set_slot(self, id: usize, value: Value<'gc>, mc: &Mutation<'gc>) {
         let slots_write = field!(Gc::write(mc, self.0), ScriptObjectData, slots).as_deref();

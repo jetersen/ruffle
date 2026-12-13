@@ -315,6 +315,89 @@ enum RunState {
     Stepping,
 }
 
+/// Snapshot of lightweight runtime/GC counters on a [`Player`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct PlayerRuntimeStats {
+    pub gc_count: usize,
+    pub movie_libraries: usize,
+    pub avm2_class_registry: usize,
+    pub stage_objects: usize,
+    pub orphans: usize,
+    pub broadcast_listeners: usize,
+    pub active_loaders: usize,
+    pub active_timers: usize,
+    pub stage_domain_defs: usize,
+    pub stage_domain_classes: usize,
+}
+
+/// Opt-in dev-only per-frame timing breakdown captured by [`Player::run_frame`].
+/// Only compiled when `ruffle_core`'s `profile` Cargo feature is enabled (OFF in prod builds).
+#[cfg(feature = "profile")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerTickProfile {
+    pub total_ns: u64,
+    pub preload_ns: u64,
+    pub avm2_enter_ns: u64,
+    pub avm2_construct_ns: u64,
+    pub avm2_scripts_ns: u64,
+    pub avm2_exit_ns: u64,
+    pub exit_loaders_ns: u64,
+    pub loader_complete_count: u32,
+    pub loader_complete_ns: u64,
+    pub goto_total_ns: u64,
+    pub goto_inner_count: u32,
+    pub goto_inner_ns: u64,
+    pub avm1_ns: u64,
+    pub collect_debt_ns: u64,
+    pub orphans: usize,
+    pub movie_libraries: usize,
+    pub gc_count: usize,
+}
+
+#[cfg(feature = "profile")]
+impl PlayerTickProfile {
+    pub fn format_summary(&self) -> String {
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        format!(
+            "total={:.2}ms preload={:.2}ms avm2(enter={:.2}ms,construct={:.2}ms,scripts={:.2}ms,exit={:.2}ms,exit_loaders={:.2}ms,complete={}({:.2}ms),goto_total={:.2}ms,goto_inner={}({:.2}ms)) avm1={:.2}ms collect_debt={:.2}ms orphans={} libs={} gc={}",
+            ms(self.total_ns),
+            ms(self.preload_ns),
+            ms(self.avm2_enter_ns),
+            ms(self.avm2_construct_ns),
+            ms(self.avm2_scripts_ns),
+            ms(self.avm2_exit_ns),
+            ms(self.exit_loaders_ns),
+            self.loader_complete_count,
+            ms(self.loader_complete_ns),
+            ms(self.goto_total_ns),
+            self.goto_inner_count,
+            ms(self.goto_inner_ns),
+            ms(self.avm1_ns),
+            ms(self.collect_debt_ns),
+            self.orphans,
+            self.movie_libraries,
+            self.gc_count,
+        )
+    }
+}
+
+#[cfg(feature = "profile")]
+thread_local! {
+    static ACTIVE_TICK_PROFILE: std::cell::Cell<Option<PlayerTickProfile>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "profile")]
+pub(crate) fn tick_profile_add(f: impl FnOnce(&mut PlayerTickProfile)) {
+    ACTIVE_TICK_PROFILE.with(|cell| {
+        if let Some(mut p) = cell.get() {
+            f(&mut p);
+            cell.set(Some(p));
+        }
+    });
+}
+
 pub struct Player {
     /// The version of the player we're emulating.
     ///
@@ -354,6 +437,9 @@ pub struct Player {
     rng: AvmRng,
 
     gc_arena: Rc<RefCell<GcArena>>,
+
+    #[cfg(feature = "profile")]
+    last_tick_profile: PlayerTickProfile,
 
     frame_rate: f64,
     forced_frame_rate: bool,
@@ -2008,6 +2094,11 @@ impl Player {
 
     #[instrument(level = "debug", skip_all)]
     pub fn run_frame(&mut self) {
+        #[cfg(feature = "profile")]
+        let t_total = Instant::now();
+        #[cfg(feature = "profile")]
+        ACTIVE_TICK_PROFILE.with(|cell| cell.set(Some(PlayerTickProfile::default())));
+
         let frame_time = self.frame_time(750_000_000.0);
         let frame_time = Duration::from_nanos(frame_time as u64);
         let (mut execution_limit, may_execute_while_streaming) = match self.load_behavior {
@@ -2021,16 +2112,26 @@ impl Player {
             ),
             LoadBehavior::Blocking => (ExecutionLimit::none(), false),
         };
+        #[cfg(feature = "profile")]
+        let t_preload = Instant::now();
         let preload_finished = self.preload(&mut execution_limit);
+        #[cfg(feature = "profile")]
+        tick_profile_add(|p| p.preload_ns += t_preload.elapsed().as_nanos() as u64);
 
         if !preload_finished && !may_execute_while_streaming {
+            #[cfg(feature = "profile")]
+            ACTIVE_TICK_PROFILE.with(|cell| cell.set(None));
             return;
         }
 
         self.update(|context| {
             // TODO: Is this order correct?
             run_all_phases_avm2(context);
+            #[cfg(feature = "profile")]
+            let t_avm1 = Instant::now();
             Avm1::run_frame(context);
+            #[cfg(feature = "profile")]
+            tick_profile_add(|p| p.avm1_ns += t_avm1.elapsed().as_nanos() as u64);
             AudioManager::update_sounds(context);
             LocalConnections::update_connections(context);
 
@@ -2039,9 +2140,31 @@ impl Player {
             for cb in std::mem::take(context.post_frame_callbacks) {
                 (cb.callback)(context, cb.data);
             }
+
+            #[cfg(feature = "profile")]
+            tick_profile_add(|p| {
+                p.orphans = context.orphan_manager.len();
+                p.movie_libraries = context.library.movie_library_count();
+            });
         });
 
+        #[cfg(feature = "profile")]
+        {
+            let gc_count = self.gc_arena.borrow().metrics().total_gc_count();
+            if let Some(mut p) = ACTIVE_TICK_PROFILE.with(|cell| cell.take()) {
+                p.total_ns = t_total.elapsed().as_nanos() as u64;
+                p.gc_count = gc_count;
+                self.last_tick_profile = p;
+            }
+        }
+
         self.needs_render = true;
+    }
+
+    /// Returns the dev-only timing breakdown captured during the last `run_frame()`.
+    #[cfg(feature = "profile")]
+    pub fn last_tick_profile(&self) -> &PlayerTickProfile {
+        &self.last_tick_profile
     }
 
     pub fn render(&mut self) {
@@ -2440,9 +2563,326 @@ impl Player {
         self.update_mouse_state(EnumSet::empty(), false, &mut false);
 
         // GC
+        #[cfg(feature = "profile")]
+        let t_gc = Instant::now();
         self.gc_arena.borrow_mut().collect_debt();
+        #[cfg(feature = "profile")]
+        tick_profile_add(|p| p.collect_debt_ns += t_gc.elapsed().as_nanos() as u64);
 
         rval
+    }
+
+    /// Drives a full garbage collection cycle on the player's GC arena immediately.
+    /// Useful for keeping RSS bounded in long-lived viewers and memory-capped workers.
+    pub fn collect_garbage(&mut self) {
+        let mut arena = self.gc_arena.borrow_mut();
+        // If a cycle is already underway, finish it first, then run a fresh full cycle
+        // so objects unlinked just before this call are reclaimed immediately.
+        if arena.collection_phase() != gc_arena::arena::CollectionPhase::Sleeping {
+            arena.finish_cycle();
+        }
+        arena.finish_cycle();
+    }
+
+    /// Lightweight (~20 µs, no stop-the-world GC) eviction of `MovieLibrary` entries, detached
+    /// `OrphanManager` entries, removed AVM1 clips, and dead broadcast listeners for child SWFs
+    /// that are no longer referenced by the root movie, any display object on stage, or any active
+    /// loader. Call between jobs so incremental GC can reclaim dead child SWFs without needing a
+    /// full `prune_unused_movie_libraries()` major GC pause on every job.
+    pub fn evict_unused_movie_libraries(&mut self) -> usize {
+        self.mutate_with_update_context(|uc| {
+            let mut live_movies = fnv::FnvHashSet::default();
+            live_movies.insert(uc.root_swf.as_ptr());
+
+            let mut stack: Vec<DisplayObject<'_>> = vec![uc.stage.into()];
+            while let Some(object) = stack.pop() {
+                live_movies.insert(object.movie().as_ptr());
+                if let Some(mask) = object.masker() {
+                    stack.push(mask);
+                }
+                if let Some(container) = object.as_container() {
+                    stack.extend(container.iter_render_list());
+                } else if let Some(button) = object.as_avm2_button() {
+                    for state in [
+                        swf::ButtonState::UP,
+                        swf::ButtonState::OVER,
+                        swf::ButtonState::DOWN,
+                        swf::ButtonState::HIT_TEST,
+                    ] {
+                        if let Some(child) = button.get_state_child(state) {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+
+            uc.load_manager.collect_live_movies(&mut live_movies);
+            let mc = uc.gc();
+            uc.avm1.prune_removed_clips(mc);
+            uc.orphan_manager.retain_movies(&live_movies, mc);
+            uc.avm2.prune_broadcast_listeners(mc);
+            uc.library.retain_movies(&live_movies)
+        })
+    }
+
+    /// Evicts `MovieLibrary` entries (and their GPU shapes/textures) for child SWFs that are
+    /// no longer referenced by the root movie, any display object on the stage, or any active loader,
+    /// then runs a full GC sweep and prunes dead weak references from orphan/broadcast lists.
+    /// Returns the number of evicted movie libraries.
+    pub fn prune_unused_movie_libraries(&mut self) -> usize {
+        let evicted = self.evict_unused_movie_libraries();
+
+        self.collect_garbage();
+
+        // Compact weak-reference tables immediately after GC so dead orphans and
+        // removed broadcast listeners don't linger into the next tick.
+        self.mutate_with_update_context(|uc| {
+            let mc = uc.gc();
+            uc.orphan_manager.cleanup_dead_orphans(mc);
+            uc.avm2.prune_broadcast_listeners(mc);
+        });
+
+        evicted
+    }
+
+    /// Returns lightweight runtime/GC counters for diagnosing per-job heap or tick creep.
+    pub fn runtime_stats(&mut self) -> PlayerRuntimeStats {
+        let gc_count = self.gc_arena.borrow().metrics().total_gc_count();
+        self.mutate_with_update_context(|uc| {
+            let mut stage_objects = 0usize;
+            let mut stack: Vec<DisplayObject<'_>> = vec![uc.stage.into()];
+            while let Some(object) = stack.pop() {
+                stage_objects += 1;
+                if let Some(container) = object.as_container() {
+                    stack.extend(container.iter_render_list());
+                }
+            }
+            let stage_domain = uc.avm2.stage_domain();
+            PlayerRuntimeStats {
+                gc_count,
+                movie_libraries: uc.library.movie_library_count(),
+                avm2_class_registry: uc.library.avm2_class_registry_count(),
+                stage_objects,
+                orphans: uc.orphan_manager.len(),
+                broadcast_listeners: uc.avm2.broadcast_listener_count(),
+                active_loaders: uc.load_manager.len(),
+                active_timers: uc.timers.len(),
+                stage_domain_defs: stage_domain.defs_count(),
+                stage_domain_classes: stage_domain.classes_count(),
+            }
+        })
+    }
+
+    /// Walks `OrphanManager`'s live orphans on demand and groups them by display-object kind,
+    /// AVM2 class name, owning SWF URL, and normalized instance name. Zero overhead until called.
+    pub fn debug_orphan_summary(&mut self) -> crate::diagnostics::OrphanSummary {
+        self.mutate_with_update_context(|uc| crate::diagnostics::collect_orphan_summary(uc))
+    }
+
+    /// Collects a full on-demand leak report combining [`PlayerRuntimeStats`],
+    /// [`OrphanSummary`](crate::diagnostics::OrphanSummary), live broadcast-listener classes,
+    /// live `MovieLibrary` SWF URLs, and stage class counts. Zero overhead until called.
+    pub fn debug_leak_report(&mut self) -> crate::diagnostics::LeakReport {
+        let gc_count = self.gc_arena.borrow().metrics().total_gc_count();
+        self.mutate_with_update_context(|uc| crate::diagnostics::collect_leak_report(uc, gc_count))
+    }
+
+    /// Runs an on-demand BFS from all `GcRootData` AVM2/display roots (`LoadManager`, `Stage`,
+    /// `Domain` static `ClassObject`s & script globals, `ExternalInterface`, `Timers`,
+    /// `broadcast_list`, `MouseData`, etc.) and returns human-readable shortest retainer chains
+    /// to live objects whose AS3 class name contains `target_class_substr` (up to `max_paths`).
+    /// Zero overhead during normal ticks/frames.
+    pub fn debug_find_retainers(
+        &mut self,
+        target_class_substr: &str,
+        max_paths: usize,
+    ) -> Vec<String> {
+        self.mutate_with_update_context(|uc| {
+            crate::diagnostics::find_retainer_paths(uc, target_class_substr, max_paths)
+        })
+    }
+
+    /// Destructively clears every `GcRootData` field one-by-one (running `collect_garbage()`
+    /// after each step) to prove with certainty which GC root is keeping live orphans matching
+    /// `target_class_substr` alive.
+    ///
+    /// **Diagnostic-only & destructive**: only call immediately before dropping the `Player`
+    /// (e.g., when `--assert-no-leak` has already failed).
+    pub fn debug_bisect_orphan_roots(&mut self, target_class_substr: &str) -> Vec<String> {
+        let mut log = Vec::new();
+
+        let measure = |player: &mut Player| -> (usize, usize, usize) {
+            let gc_count = player.gc_arena.borrow().metrics().total_gc_count();
+            let (matching, total) = player.gc_arena.borrow().mutate(|mc, root| {
+                let data = root.data.borrow();
+                crate::diagnostics::count_matching_orphans(
+                    &data.orphan_manager,
+                    mc,
+                    target_class_substr,
+                )
+            });
+            (matching, total, gc_count)
+        };
+
+        let mut prev = measure(self);
+        log.push(format!(
+            "baseline: matching={} total_orphans={} gc_count={}",
+            prev.0, prev.1, prev.2
+        ));
+        let vec_summary = self
+            .gc_arena
+            .borrow()
+            .mutate(|_, root| root.data.borrow().avm2.debug_generic_vector_app_summary());
+        log.push(format!("info: {vec_summary}"));
+
+        let record = |name: &str,
+                      player: &mut Player,
+                      prev: &mut (usize, usize, usize),
+                      log: &mut Vec<String>,
+                      only_if_dropped: bool| {
+            player.collect_garbage();
+            let cur = measure(player);
+            if !only_if_dropped || cur.0 < prev.0 || cur.1 < prev.1 {
+                let marker = if cur.0 < prev.0 { " <--- DROPPED!" } else { "" };
+                log.push(format!(
+                    "after {name}: matching={} ({:+}) total_orphans={} ({:+}) gc_count={} ({:+}){marker}",
+                    cur.0,
+                    cur.0 as isize - prev.0 as isize,
+                    cur.1,
+                    cur.1 as isize - prev.1 as isize,
+                    cur.2,
+                    cur.2 as isize - prev.2 as isize,
+                ));
+            }
+            *prev = cur;
+        };
+
+        macro_rules! step {
+            ($name:expr, |$mc:ident, $root:ident| $body:block) => {
+                self.gc_arena.borrow().mutate(|$mc, $root| $body);
+                record($name, self, &mut prev, &mut log, false);
+            };
+        }
+
+        step!("post_frame+unbound+drag+mouse+ctx+shared", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.post_frame_callbacks.clear();
+            d.unbound_text_fields.clear();
+            d.drag_object = None;
+            d.mouse_data.hovered = None;
+            d.mouse_data.pressed = None;
+            d.mouse_data.right_pressed = None;
+            d.mouse_data.middle_pressed = None;
+            d.current_context_menu = None;
+            d.avm1_shared_objects.clear();
+            d.avm2_shared_objects.clear();
+        });
+        step!("timers+external_interface+io", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.timers = Timers::new();
+            d.external_interface = ExternalInterface::new(None, Box::new(NullFsCommandProvider));
+            d.audio_manager = AudioManager::new();
+            d.stream_manager = StreamManager::new();
+            d.sockets = Sockets::empty();
+            d.net_connections = NetConnections::default();
+            d.local_connections = LocalConnections::empty();
+            d.action_queue = ActionQueue::new();
+            d.load_manager = LoadManager::new();
+        });
+        step!("avm1", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            let mut fresh_interner = AvmStringInterner::new(mc);
+            let new_avm1 = {
+                // SAFETY: `StringContext` is dropped at the end of this block before `fresh_interner` moves.
+                let interner: &mut _ = unsafe { &mut *(&mut fresh_interner as *mut _) };
+                let mut sc = StringContext::from_parts(mc, interner);
+                Avm1::new(&mut sc, 10)
+            };
+            d.avm1 = new_avm1;
+        });
+        step!("stage", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            let fake = SwfMovie::new(mc, SwfMovieData::empty(10, None));
+            d.stage = Stage::empty(mc, false, fake);
+        });
+        step!("root_movie_domain.clear_in_place", |mc, root| {
+            let d = root.data.borrow();
+            if let Some(lib) = d.library.library_for_movie(d.root_swf)
+                && let Some(dom) = lib.try_avm2_domain()
+            {
+                dom.debug_clear_in_place(mc);
+            }
+        });
+        step!("library", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.library = Library::empty();
+        });
+        step!("avm2.misc+callstack", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.avm2.debug_clear_misc();
+            *root.avm2_callstack.borrow_mut(mc) = CallStack::new();
+        });
+        step!("avm2.toplevel_global", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.avm2.debug_clear_toplevel_global();
+        });
+        step!("avm2.stage_domain.clear_in_place", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.avm2.debug_clear_stage_domain(mc);
+        });
+        step!("avm2.playerglobals_domain.clear_in_place", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.avm2.debug_clear_playerglobals_domain(mc);
+        });
+        let app_names = self
+            .gc_arena
+            .borrow()
+            .mutate(|_, root| root.data.borrow().avm2.debug_all_generic_vector_app_names());
+        for app_name in &app_names {
+            self.gc_arena.borrow().mutate(|mc, root| {
+                root.data
+                    .borrow_mut(mc)
+                    .avm2
+                    .debug_remove_generic_vector_app_by_name(mc, app_name);
+            });
+            record(
+                &format!("generic_vector.app[{app_name}]"),
+                self,
+                &mut prev,
+                &mut log,
+                true,
+            );
+        }
+        step!("avm2.generic_vector.applications", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.avm2.debug_clear_generic_vector_applications(mc);
+        });
+        step!("avm2.system_classes_only", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.avm2.debug_clear_system_classes_only();
+        });
+        step!("avm2.system_class_defs_only", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.avm2.debug_clear_system_class_defs_only();
+        });
+        step!("avm2.full_reset", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            let runtime = d.avm2.player_runtime;
+            let mut fresh_interner = AvmStringInterner::new(mc);
+            let new_avm2 = {
+                // SAFETY: `StringContext` is dropped at the end of this block before `fresh_interner` moves.
+                let interner: &mut _ = unsafe { &mut *(&mut fresh_interner as *mut _) };
+                let mut sc = StringContext::from_parts(mc, interner);
+                Avm2::new(&mut sc, 10, runtime)
+            };
+            d.avm2 = new_avm2;
+        });
+        step!("dynamic_root", |mc, root| {
+            let mut d = root.data.borrow_mut(mc);
+            d.dynamic_root = DynamicRootSet::new(mc);
+        });
+
+        log
     }
 
     pub fn flush_shared_objects(&mut self) {
@@ -3166,6 +3606,8 @@ impl PlayerBuilder {
                         self.fs_command_provider,
                     )
                 }))),
+                #[cfg(feature = "profile")]
+                last_tick_profile: PlayerTickProfile::default(),
             })
         });
 

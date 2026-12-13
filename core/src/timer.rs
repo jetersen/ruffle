@@ -256,6 +256,29 @@ impl<'gc> Timers<'gc> {
         }
     }
 
+    pub(crate) fn iter_avm2_objects(&self) -> impl Iterator<Item = crate::avm2::Object<'gc>> + '_ {
+        self.timers.values().flat_map(|t| match &t.0.callback {
+            TimerCallback::Avm2Callback { closure, params } => {
+                let mut objs = Vec::new();
+                if let Some(c) = closure {
+                    objs.push((*c).into());
+                }
+                for p in params {
+                    if let Some(o) = p.as_object() {
+                        objs.push(o);
+                    }
+                }
+                objs
+            }
+            _ => Vec::new(),
+        })
+    }
+
+    /// Number of currently active timers.
+    pub fn len(&self) -> usize {
+        self.timers.len()
+    }
+
     /// Whether there are no timers active.
     pub fn is_empty(&self) -> bool {
         self.timers.is_empty()

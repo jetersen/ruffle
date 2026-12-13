@@ -5,7 +5,7 @@ use crate::character::Character;
 use crate::display_object::{Bitmap, DisplayObject, Graphic, MorphShape, Text};
 use crate::font::{Font, FontDescriptor, FontLike, FontQuery, FontType};
 use crate::string::AvmString;
-use crate::tag_utils::{SwfMovie, SwfSlice};
+use crate::tag_utils::{SwfMovie, SwfMovieData, SwfSlice};
 use gc_arena::{Collect, Mutation};
 use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::BitmapHandle;
@@ -345,6 +345,10 @@ impl<'gc> MovieLibrary<'gc> {
     pub fn try_avm2_domain(&self) -> Option<Avm2Domain<'gc>> {
         self.avm2_domain
     }
+
+    pub(crate) fn iter_characters(&self) -> impl Iterator<Item = &Character<'gc>> {
+        self.characters.values()
+    }
 }
 
 pub struct MovieLibrarySource<'a, 'gc> {
@@ -456,6 +460,44 @@ impl<'gc> Library<'gc> {
 
     pub fn known_movies(&self) -> impl Iterator<Item = SwfMovie<'gc>> {
         self.movie_libraries.known_movies()
+    }
+
+    pub fn movie_library_count(&self) -> usize {
+        self.movie_libraries.0.len()
+    }
+
+    pub fn avm2_class_registry_count(&self) -> usize {
+        self.avm2_class_registry.class_map.len()
+    }
+
+    pub(crate) fn iter_avm2_class_registry(&self) -> impl Iterator<Item = Avm2Class<'gc>> + '_ {
+        self.avm2_class_registry.class_map.keys().copied()
+    }
+
+    /// Retains only movie libraries (and their AVM2 symbol class mappings) whose `SwfMovieData`
+    /// pointer is in `keep`. Returns the number of evicted movie libraries.
+    pub fn retain_movies(&mut self, keep: &FnvHashSet<*const SwfMovieData>) -> usize {
+        let before = self.movie_libraries.0.len();
+        self.movie_libraries
+            .0
+            .retain(|movie, _| keep.contains(&movie.as_ptr()));
+        self.avm2_class_registry
+            .class_map
+            .retain(|_, symbol| keep.contains(&symbol.0.as_ptr()));
+        before.saturating_sub(self.movie_libraries.0.len())
+    }
+
+    /// Evicts a single unloaded child `SwfMovie`'s `MovieLibrary` and AVM2 symbol class mappings
+    /// immediately (without requiring a full GC sweep), allowing incremental GC to reclaim it.
+    pub fn evict_movie(&mut self, movie: SwfMovie<'gc>) -> bool {
+        let removed = self.movie_libraries.0.remove(&movie).is_some();
+        if removed {
+            let ptr = movie.as_ptr();
+            self.avm2_class_registry
+                .class_map
+                .retain(|_, symbol| !std::ptr::eq(symbol.0.as_ptr(), ptr));
+        }
+        removed
     }
 
     /// Returns the default Font implementations behind the built in names (ie `_sans`)

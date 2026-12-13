@@ -88,6 +88,8 @@ tracy_avm = ["dep:tracy-client"]
 timeline_debug = []
 mp3 = ["symphonia", "symphonia/mp3"]
 aac = ["symphonia", "symphonia/aac"]
+# Opt-in dev-only per-tick timing breakdown (`Player::last_tick_profile`). OFF in prod builds.
+profile = []
 nellymoser = ["nellymoser-rs"]
 audio = ["dasp", "dep:realfft", "dep:id3"]
 known_stubs = ["linkme", "serde"]

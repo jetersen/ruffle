@@ -388,6 +388,15 @@ impl<'gc> ExternalInterface<'gc> {
         self.provider = provider.map(Rc::from);
     }
 
+    pub(crate) fn iter_avm2_callbacks(
+        &self,
+    ) -> impl Iterator<Item = (&str, Avm2FunctionObject<'gc>)> + '_ {
+        self.callbacks.iter().filter_map(|(name, cb)| match cb {
+            Callback::Avm2 { method } => Some((name.as_str(), *method)),
+            Callback::Avm1 { .. } => None,
+        })
+    }
+
     pub fn add_callback(&mut self, name: String, callback: Callback<'gc>) {
         self.callbacks.insert(name.clone(), callback);
         if let Some(provider) = &self.provider {

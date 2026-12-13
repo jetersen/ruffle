@@ -115,6 +115,20 @@ impl<'gc> Domain<'gc> {
         Ref::map(self.0.cell.borrow(), |r| &r.classes)
     }
 
+    pub fn defs_count(self) -> usize {
+        self.0.cell.borrow().defs.len()
+    }
+
+    pub fn classes_count(self) -> usize {
+        self.0.cell.borrow().classes.len()
+    }
+
+    pub(crate) fn debug_clear_in_place(self, mc: &Mutation<'gc>) {
+        let mut cell = self.cell_mut(mc);
+        cell.defs.clear();
+        cell.classes.clear();
+    }
+
     pub fn is_playerglobals_domain(&self, avm2: &Avm2<'gc>) -> bool {
         std::ptr::eq(Gc::as_ptr(avm2.playerglobals_domain.0), Gc::as_ptr(self.0))
     }

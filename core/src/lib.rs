@@ -21,6 +21,7 @@ pub mod bitmap;
 mod character;
 pub mod context;
 pub mod context_menu;
+pub mod diagnostics;
 mod drawing;
 mod ecma_conversions;
 pub mod events;
@@ -59,10 +60,15 @@ pub mod i18n;
 pub mod stub;
 
 pub use context_menu::ContextMenuItem;
+pub use diagnostics::{BroadcastBucket, LeakReport, OrphanBucket, OrphanSummary};
 pub use events::PlayerEvent;
 pub use indexmap;
 pub use loader::LoadBehavior;
-pub use player::{Player, PlayerBuilder, PlayerMode, PlayerRuntime, StaticCallstack, TickMode};
+#[cfg(feature = "profile")]
+pub use player::PlayerTickProfile;
+pub use player::{
+    Player, PlayerBuilder, PlayerMode, PlayerRuntime, PlayerRuntimeStats, StaticCallstack, TickMode,
+};
 pub use ruffle_common::duration::FloatDuration;
 pub use ruffle_render::backend::ViewportDimensions;
 pub use swf;

@@ -18,6 +18,7 @@ use ruffle_common::utils::HasPrefixField;
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::commands::CommandHandler;
 use std::cell::{OnceCell, RefCell, RefMut};
+use std::sync::Arc;
 use swf::{CharacterId, Point, Rectangle, Twips};
 
 #[derive(Clone, Collect, Copy)]
@@ -46,10 +47,10 @@ pub struct GraphicData<'gc> {
 }
 
 impl<'gc> Graphic<'gc> {
-    /// Construct a `Graphic` from it's associated `Shape` tag.
+    /// Construct a `Graphic` from its associated `Shape` tag.
     pub fn from_swf_tag(
         context: &mut UpdateContext<'gc>,
-        swf_shape: swf::Shape,
+        swf_shape: Arc<swf::Shape>,
         movie: SwfMovie<'gc>,
     ) -> Self {
         let shared = GraphicShared {
@@ -79,7 +80,7 @@ impl<'gc> Graphic<'gc> {
             id: 0,
             shape_bounds: Default::default(),
             edge_bounds: Default::default(),
-            shape: swf::Shape {
+            shape: Arc::new(swf::Shape {
                 version: 32,
                 id: 0,
                 shape_bounds: Default::default(),
@@ -90,7 +91,7 @@ impl<'gc> Graphic<'gc> {
                     line_styles: Vec::new(),
                 },
                 shape: Vec::new(),
-            },
+            }),
             movie: *context.root_swf,
             scaled_handle: RefCell::new(TessellationCache::new()),
         };
@@ -144,16 +145,41 @@ impl<'gc> Graphic<'gc> {
             }
         }
 
-        // Tessellate at the current scale
-        let library = context
-            .library
-            .library_for_movie(shared.movie)
-            .expect("Graphic's movie has a library");
-        let new_handle = context.renderer.register_shape_with_scale(
-            (&shared.shape).into(),
-            &MovieLibrarySource { library },
-            current_scale,
-        );
+        // Check whether the renderer already holds a cached shape for this (movie_uid, char_id)
+        // before running `DistilledShape::from(&swf::Shape)` edge-loop distillation.
+        let movie_uid = shared.movie.uid();
+        let cache_key = (movie_uid, shared.id);
+        let new_handle = if movie_uid != 0
+            && shared.id != 0
+            && let Some(handle) = context
+                .renderer
+                .lookup_cached_shape(cache_key, current_scale)
+        {
+            handle
+        } else {
+            // The owning child SWF's `MovieLibrary` may already have been evicted by an
+            // immediate `unloadAndStop()` (e.g. DragonBones extracting `Graphic` vector
+            // symbols off-stage before unloading the loader). Fall back to
+            // `NullBitmapSource` since `shared.shape` is already owned via `Arc`.
+            let distilled = shared.shape.as_ref().into();
+            let movie_source;
+            let source: &dyn ruffle_render::bitmap::BitmapSource =
+                if let Some(library) = context.library.library_for_movie(shared.movie) {
+                    movie_source = MovieLibrarySource { library };
+                    &movie_source
+                } else {
+                    &ruffle_render::backend::null::NullBitmapSource
+                };
+            if movie_uid != 0 && shared.id != 0 {
+                context
+                    .renderer
+                    .register_shape_cached(distilled, source, current_scale, cache_key)
+            } else {
+                context
+                    .renderer
+                    .register_shape_with_scale(distilled, source, current_scale)
+            }
+        };
 
         {
             let mut cache = shared.scaled_handle.borrow_mut();
@@ -283,8 +309,12 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
                     return true;
                 }
             } else {
-                let shape = &self.0.shared.get().shape;
-                return ruffle_render::shape_utils::shape_hit_test(shape, point, &local_matrix);
+                let shared = self.0.shared.get();
+                return ruffle_render::shape_utils::shape_hit_test(
+                    shared.shape.as_ref(),
+                    point,
+                    &local_matrix,
+                );
             }
         }
 
@@ -333,7 +363,7 @@ struct GraphicShared<'gc> {
     id: CharacterId,
 
     #[collect(require_static)]
-    shape: swf::Shape,
+    shape: Arc<swf::Shape>,
 
     #[collect(require_static)]
     shape_bounds: Rectangle<Twips>,
