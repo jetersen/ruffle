@@ -1,0 +1,24 @@
+[package]
+name = "ruffle_render_cpu2d"
+description = "Pure-CPU 2D Ruffle RenderBackend powered by tiny-skia (zero GPU/Vulkan/LLVM)"
+authors.workspace = true
+edition.workspace = true
+homepage.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Opt-in dev-only per-frame command/timing breakdown inside `Cpu2dRenderBackend::submit_frame`.
+# Must stay OFF by default in production container builds.
+profile = []
+
+[dependencies]
+ruffle_render = { path = ".." }
+swf = { path = "../../swf" }
+tiny-skia = "0.11"
