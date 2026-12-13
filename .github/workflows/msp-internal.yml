@@ -1,0 +1,62 @@
+name: MSP Internal Ruffle Verification
+
+on:
+  push:
+    branches:
+      - "feat/msp-internal-*"
+      - "msp-internal*"
+  pull_request:
+    branches:
+      - "msp-internal*"
+  schedule:
+    - cron: "0 6 * * 1" # Weekly check for drift / regressions
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-msp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read toolchain versions from Cargo.toml
+        id: versions
+        shell: bash
+        run: |
+          RUST_VERSION="$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
+          WBG_VERSION="$(sed -nE 's/^wasm-bindgen[[:space:]]*=[[:space:]]*(\{[[:space:]]*version[[:space:]]*=[[:space:]]*)?"=?([^"]+)".*/\2/p' Cargo.toml | head -n1)"
+          echo "rust=${RUST_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "wasm_bindgen=${WBG_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.versions.outputs.rust }}
+          targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Cache cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli & binaryen
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binaryen
+          cargo install --locked wasm-bindgen-cli --version "=${{ steps.versions.outputs.wasm_bindgen }}"
+
+      - name: Install web dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Run MSP verification suite
+        run: ./scripts/verify-msp.sh
